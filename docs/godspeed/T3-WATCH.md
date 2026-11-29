@@ -23,7 +23,7 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
-| 2026-11-29 | Copy a chat table as Markdown, CSV or space-aligned text for chat apps (`a91808a108`; CJK and symbol widths `342166cdb9`, `01978dce19`) | PR #TBD |
+| 2026-11-29 | Copy a chat table as Markdown, CSV or space-aligned text for chat apps (`a91808a108`; CJK and symbol widths `342166cdb9`, `01978dce19`) | PR #122 |
 | 2026-11-29 | MCP servers and skills chosen per thread with settings defaults; agents add or switch an MCP server for one project and name env vars instead of writing keys (`5f6bbfe579`, `87e1ca752b`, `610aacf91c`) | queued (large; Godspeed's MCP set is global per harness) |
 | 2026-11-29 | Customizable sidebar thread rows (`3952ee33ec`) | queued (choose which badges a sidebar row shows; check `shell/spaces.rs` row layout) |
 | 2026-11-29 | Machine load warnings can be hidden, never list a busy process as 0 cores, stop while CPUs idle, ignore jobs outside T3 at their own memory limit (`0319f32a2c`, `eec21fa225`, `51386fc226`, `517cbe5555`) | queued (with the host pressure warnings, `70709c4d4d`) |
