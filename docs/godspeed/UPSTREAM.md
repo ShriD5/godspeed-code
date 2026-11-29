@@ -3,7 +3,7 @@
 Godspeed ports Zeron's commits instead of merging them: the rebrand touches most files, so a raw
 merge conflicts everywhere. Each ported commit carries a trailer `Upstream: zeronsh/zeron@<sha>`.
 
-Synced through: zeronsh/zeron@fbb4083a4 (2026-11-25)
+Synced through: zeronsh/zeron@7ac34e0b3 (2026-11-29)
 
 Deferred, waiting on the owner's call (not ported; revisit before porting anything that builds on them):
 - cc7da5c2 "Zeron Cloud, provider switching, and the phone model picker" (#966): 369 files,
@@ -245,6 +245,31 @@ Deferred, waiting on the owner's call (not ported; revisit before porting anythi
     starts, deferred) and builds on the deferred Antigravity hardening (890c4527e). Its
     new proto field touches every engine/harness test initializer. Port with 890c4527e.
   - Skipped: version bumps (b7b1e2d3, 26000a74), 46f18fe4 (Cloud install script, edge).
+- Deferred 2026-11-29 (fbb4083a4..7ac34e0b3: 53 commits, 48 non-merge). Nothing ported.
+  - ae294f534 (background delegation: durable subagent tasks on any provider or device, a
+    parent that waits, Waiting shelf; 105 files outside zgx, new engine `delegation.rs`, mcp
+    `tools/delegation.rs`, proto `delegation.rs`). Builds on `plugins`, `rpc/agent_gate.rs`,
+    `warm_start.rs` and harness `background.rs`, all deferred. Worth a dedicated port as
+    one feature if the owner wants it.
+  - Voice backend swap, one chain: 47c2fd5eb moves `crates/voice` from parakeet-rs/ort
+    to transcribe.cpp (CMake + C++ build, Metal on macOS) with a models.json catalogue
+    (Parakeet Ultra, then Cohere Transcribe in 664de1082). Follow-ups: 5e36cf90a, 9015f2621,
+    f2b36135d, a04a322ee, 0eb7924d4, bd5d2b013, 961e16693, c0fe924ff, 002d7d264, 65520014f,
+    94bf51eaf, 4f5442851, 9f436d92f, a3f0c5df2 (notices), docs 59fa709c4/7479dcbf3. Godspeed
+    still runs the ort backend through crates/ui; switching changes the build toolchain and
+    the voice API, so it waits for the owner.
+  - 9d1c0fc34 (iOS: one ⋯ on iPhone Duo's vertical bar): Godspeed's session bar is laid out
+    differently (title view, plain ⋯ + voice, no companions item or header menu), so 3 of 4
+    files conflict. A small hand-port (session menu as `additionalOverflowItems` on the
+    vertical bar, plus `menuRepresentation` on bar items) is possible but needs a Duo
+    simulator check.
+  - `apps/zgx` only, deferred with zgx: 9ce0aed34, 85f5221da, 4ebd48fa2, b977270a0, 82b8a0bd2,
+    25a81486e, 184d1d5b6, 3e9305528, 843af7b11, 333c957a8, 61eb81684, b5f90f61e, dffacdf3a,
+    4c462f042, 23b217f4e.
+  - Already in Godspeed: 6f60f5599 (drop the journal in the restart fixture).
+  - Skipped: landing 6588f9c64, ff8977d56, 8240d0a15, 15550d2c9, 9484cb7ee; version bumps
+    bbcf4f442, 44b1c1088; packaging 87486b68d; Zeron CI 59703441c, 43ec5ae97, 94f990628,
+    7ac34e0b3.
 - Deferred 2026-11-25 (b2ee6d1b..fbb4083a4: 33 commits, 30 non-merge). Nothing ported.
   - MCP servers (vault connections, engine gateway/OAuth/presets, per-agent "only Zeron's
     MCP servers", agents asking for MCP changes): d5ff0b1ad, 2f4768659, 848750301, 0150fde8e,
