@@ -25,6 +25,7 @@ use zeron_syntax::{HighlightKind, HighlightSpan, HighlightedDocument};
 use crate::theme::Theme;
 
 use super::parser::{Block, BlockTree, InlineRun, TableAlign};
+use super::table_copy::{TableCopyFormat, table_text};
 use super::veil::{RowVeil, apply_veil, slice_spans};
 
 /// Gap between markdown blocks inside one message (godspeed mdBlockGap).
@@ -1162,12 +1163,105 @@ fn render_table(
     // The horizontal scroller — when the floors exceed the viewport the inner
     // block keeps `min_table_width` and this viewport scrolls it.
     let scroll_id: SharedString = format!("{}-table{ix}", opts.row_key).into();
-    div()
+    let scroller = div()
         .id(scroll_id)
         .w_full()
         .overflow_x_scroll()
-        .child(inner)
+        .child(inner);
+    let Some(actions) = table_copy_actions(header, rows, align, ix, opts, theme) else {
+        return scroller.into_any_element();
+    };
+    let group: SharedString = format!("{}-table-group{ix}", opts.row_key).into();
+    div()
+        .group(group.clone())
+        .relative()
+        .w_full()
+        .child(scroller)
+        .child(
+            actions
+                .absolute()
+                .top(px(4.0))
+                .right(px(4.0))
+                .group_hover(group, |style| style.opacity(1.0)),
+        )
         .into_any_element()
+}
+
+/// The table's copy strip, shown while the table is hovered (and while its
+/// "Copied" check stands): one button per [`TableCopyFormat`].
+fn table_copy_actions(
+    header: &[Vec<InlineRun>],
+    rows: &[Vec<Vec<InlineRun>>],
+    align: &[TableAlign],
+    ix: usize,
+    opts: &RenderOptions,
+    theme: &Theme,
+) -> Option<gpui::Div> {
+    let copy = opts.copy.clone()?;
+    let copied = copy.copied_ix == Some(ix);
+    let mut strip = div()
+        .h(px(CODE_ACTION_SIZE))
+        .pl(px(6.0))
+        .pr(px(2.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .text_size(px(10.5))
+        .text_color(theme.text_muted)
+        .opacity(if copied { 1.0 } else { 0.0 })
+        .child(
+            crate::icons::icon(if copied {
+                crate::icons::CHECK
+            } else {
+                crate::icons::COPY
+            })
+            .size(px(12.0))
+            .text_color(theme.text_muted),
+        );
+    if copied {
+        return Some(strip.pr(px(6.0)).child(SharedString::from("Copied")));
+    }
+    // Serialized on click: the strip renders every frame, the copy is rare.
+    let table = Rc::new((header.to_vec(), rows.to_vec(), align.to_vec()));
+    for format in TableCopyFormat::ALL {
+        let table = table.clone();
+        let handler = copy.handler.clone();
+        let fade_key = format!("{}-table-copy{ix}-{}", opts.row_key, format.label());
+        strip = strip.child(
+            div()
+                .id(SharedString::from(fade_key.clone()))
+                .h(px(CODE_ACTION_SIZE - 6.0))
+                .px(px(5.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .bg(crate::motion::hover_blend(
+                    &fade_key,
+                    gpui::transparent_black(),
+                    crate::theme::ink(0.08),
+                ))
+                .on_hover(crate::motion::hover_listener(fade_key))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let (header, rows, align) = &*table;
+                    handler(
+                        ix,
+                        table_text(header, rows, align, format).into(),
+                        window,
+                        cx,
+                    );
+                })
+                .tooltip(move |_, cx| cx.new(|_| CodeBlockTooltip(format.tooltip().into())).into())
+                .child(format.label()),
+        );
+    }
+    Some(strip)
 }
 
 /// Flattened inline runs: one string + gpui `TextRun`s + clickable link ranges
