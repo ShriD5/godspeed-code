@@ -23,7 +23,7 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
-| 2026-11-30 | Deleting a thread deletes its side chats and the subagents working for it, nested ones too (`1891b4ecf5`) | PR #TBD |
+| 2026-11-30 | Deleting a thread deletes its side chats and the subagents working for it, nested ones too (`1891b4ecf5`) | PR #124 |
 | 2026-11-30 | Continue a thread on another machine from its menu: the conversation is imported into a linked environment (`36ca39c516`, `3f63afc1f8`, `571203911c`) | queued (large; new T3-GAPS row; Godspeed chats are bound to one device) |
 | 2026-11-30 | Stopped Claude thinking is no longer recorded as completed (`619d18306e`); a cut-off Codex reply and stopped partial plans stop streaming (`1ebd217d0d`, `6525dae995`) | queued (check our Stop path stamps open reasoning/plan entries aborted) |
 | 2026-11-30 | Launched commands die with the server (`b7635d253c`); interrupted worktree setup is retried (`73c1866fc8`) | queued (with terminal-close-kills-jobs 207fc2c48b and PR #117's setup restore) |
