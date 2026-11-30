@@ -91,7 +91,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_models",
-            description: "Models a harness offers on the chosen device (local engine when omitted). Model ids are harness-specific strings; pass one to create_chat.",
+            description: "Models a harness offers on the chosen device, including model option ids, choices, and defaults. Pass a model id and optional choices to create_chat.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -133,6 +133,7 @@ fn catalog() -> Vec<ToolDef> {
                     "notify": { "type": "boolean", "default": false, "description": "Wake this parent with durable notifications when the child needs approval, completes, or fails. Requires parent and child on the same device." },
                     "harness": { "type": "string", "description": "Harness id (see list_harnesses with the chosen device). Defaults to claude-code when available." },
                     "model": { "type": "string", "description": "Model id from list_models on the chosen device. Omit for the harness default. For Cursor, also accepts any model id its CLI supports (e.g. a parameterized id like grok-4.7-high), even if list_models doesn't enumerate it." },
+                    "model_options": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Explicit option choice ids from list_models, e.g. {\"fast\": \"false\"}. Requires a catalog model id; omitted options use harness defaults." },
                     "reasoning": { "type": "string", "description": "Reasoning level the model supports (e.g. low, medium, high, max)." },
                     "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "default": "workspace-write" },
                     "access_mode": { "type": "string", "enum": ["supervised", "auto-accept-edits", "auto", "full-access"], "description": "What the new chat's agent may do before it asks. Defaults to your own chat's mode and never exceeds it." },
@@ -701,6 +702,8 @@ struct CreateChatArgs {
     notify: bool,
     harness: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    model_options: std::collections::BTreeMap<String, String>,
     reasoning: Option<String>,
     sandbox: Option<String>,
     access_mode: Option<String>,
@@ -1101,6 +1104,7 @@ impl Tools {
                 "label": m.label,
                 "description": m.description,
                 "reasoningLevels": m.reasoning_levels,
+                "options": m.options,
             })).collect::<Vec<_>>()
         }))
     }
@@ -1311,6 +1315,27 @@ impl Tools {
             }
             None => default_harness(&harnesses).with_context(|| format!("device {device_id}"))?,
         };
+        if !args.model_options.is_empty() {
+            let model_id = args
+                .model
+                .as_deref()
+                .context("model_options requires a catalog model id")?;
+            let models = self.godspeed.models_on(harness, Some(&device_id)).await?;
+            let model = models.iter().find(|m| m.id == model_id).with_context(|| {
+                format!("model_options requires a catalog model id; {model_id:?} was not found")
+            })?;
+            for (id, value) in &args.model_options {
+                let option = model
+                    .options
+                    .iter()
+                    .find(|option| option.id == *id)
+                    .with_context(|| format!("model {model_id:?} has no option {id:?}"))?;
+                anyhow::ensure!(
+                    option.choices.iter().any(|choice| choice.id == *value),
+                    "invalid value {value:?} for model option {id:?}"
+                );
+            }
+        }
         if let Some(model) = args.model.as_deref()
             // Cursor's catalog lists each base model's parameter choices
             // (e.g. reasoning effort) as options on one entry, but its CLI
@@ -1363,7 +1388,11 @@ impl Tools {
             harness,
             model: args.model.clone(),
             reasoning,
-            model_options: Default::default(),
+            model_options: args
+                .model_options
+                .iter()
+                .map(|(key, value)| (key.clone(), json!(value)))
+                .collect(),
             sandbox: access_mode.map_or(sandbox, |mode| mode.legacy().0),
             access_mode,
         };
@@ -1478,6 +1507,7 @@ impl Tools {
             "project": space.as_ref().map(|s| json!({ "id": s.id, "name": s.display_name(), "path": s.path })),
             "harness": harness,
             "model": args.model,
+            "modelOptions": config.model_options,
             "reasoning": reasoning,
             "title": args.title,
             "parentChatId": parent_chat_id,
@@ -2591,7 +2621,11 @@ mod tests {
                     {"id":"remote-model", "label":"Remote model"}
                 ])),
                 methods::LIST_MODELS => RpcReply::Value(json!([
-                    { "id": "opus", "label": "Opus" }, { "id": "sonnet", "label": "Sonnet" }
+                    { "id": "opus", "label": "Opus" }, { "id": "sonnet", "label": "Sonnet" },
+                    { "id": "composer-2.5", "label": "Composer 2.5", "options": [{
+                        "id": "fast", "label": "Fast", "defaultChoice": "true",
+                        "choices": [{"id": "true", "label": "On"}, {"id": "false", "label": "Off"}]
+                    }] }
                 ])),
                 methods::WATCH_DOC_MESSAGES if self.transcript.is_some() => {
                     stream(json!({ "reset": self.transcript.clone().unwrap() }))
@@ -3716,6 +3750,46 @@ mod tests {
         assert_eq!(writes[1].1["op"], "renameChat");
         assert_eq!(writes[2].0, methods::QUEUE_COMMAND);
         assert_eq!(writes[2].1["command"]["request"]["prompt"], "go");
+    }
+
+    #[tokio::test]
+    async fn explicit_model_options_reach_the_first_run_and_invalid_choices_fail() {
+        let world = Arc::new(World::default());
+        let tools = tools(world.clone(), Origin::default());
+        let models = tools
+            .call("list_models", json!({"harness": "cursor"}))
+            .await
+            .unwrap();
+        let composer = models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "composer-2.5")
+            .unwrap();
+        assert_eq!(composer["options"][0]["defaultChoice"], "true");
+        assert_eq!(composer["options"][0]["choices"][1]["id"], "false");
+
+        for args in [
+            json!({"harness": "cursor", "model_options": {"fast": "false"}}),
+            json!({"harness": "cursor", "model": "composer-2.5", "model_options": {"fasst": "false"}}),
+            json!({"harness": "cursor", "model": "composer-2.5", "model_options": {"fast": "off"}}),
+            json!({"harness": "cursor", "model": "composer-2.5", "model_options": {"fast": false}}),
+        ] {
+            assert!(tools.call("create_chat", args).await.is_err());
+        }
+        assert!(world.writes.lock().unwrap().is_empty());
+
+        let created = tools
+            .call("create_chat", json!({
+                "project": "space-1", "harness": "cursor", "model": "composer-2.5",
+                "model_options": {"fast": "false"}, "prompt": "go"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(created["modelOptions"]["fast"], "false");
+        let writes = world.writes.lock().unwrap();
+        assert_eq!(writes[0].1["config"]["modelOptions"]["fast"], "false");
+        assert_eq!(writes[1].1["command"]["request"]["modelOptions"]["fast"], "false");
     }
 
     /// Cursor's catalog only lists each base model's parameter choices as
