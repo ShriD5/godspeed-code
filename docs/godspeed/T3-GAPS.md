@@ -72,6 +72,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Chat | Add a pull request's review comments to the composer as context | `apps/web/src/components/chat/` (`f08d8dd0a5`) | MISSING: PR threads are answered from the PR pane only | low |
 | Chat | Run a code block's command in the terminal | `apps/web/src/components/chat/MarkdownCodeBlock.tsx` ("Run in terminal") | MISSING | med |
 | Chat | Fork a new thread from any response | `apps/web/src/components/chat/TimelineAssistantRows.tsx` ("Fork from this response") | PARTIAL: side chat forks the conversation through its latest completed reply (`crates/ui/src/shell/side_chats.rs` `fork_chat`); no pick of an earlier response | med |
+| Chat | Continue a thread on another machine: import the conversation into a linked environment and keep working there | `apps/server` `t3_thread_import`, thread menu "Continue on…" (`571203911c`) | MISSING: a chat stays on the device that hosts it; `set_chat_project` only re-homes a chat before its first turn | med |
 | Chat | Response streaming mode: turn or paragraph | `packages/contracts/src/settings.ts` (`ResponseStreamingMode`) | MISSING: live streaming only | low |
 | Chat | GitHub alert blocks and `<details>` collapsibles in replies | `apps/web/src/markdownGithubAlerts.test.tsx`; `apps/web/src/components/chat/MarkdownDetails.tsx` | MISSING: `crates/ui/src/markdown/` has no alert or details rendering | low |
 | Chat | Inline video: play video attachments and video in replies | `apps/web/src/components/media/MediaVideoPlayer.tsx` | MISSING | low |
@@ -221,6 +222,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
+| Deleting a chat deletes its side chats and subagents, nested ones too, stopping any that still run; the confirmation names them | #TBD |
 | Regenerate a chat's title from its whole conversation (chat menu and command palette) | #106 |
 | Markdown file previews hide a leading YAML frontmatter block (SKILL.md, agent files) instead of showing it as a rule and a heading; task toggles and line comments keep their offsets | #105 |
 | Claude approval, question and MCP form cards close when Claude withdraws the request (a PermissionRequest hook answered it), and the request gets no stale answer | #101 |

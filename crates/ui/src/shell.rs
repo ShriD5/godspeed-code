@@ -7051,7 +7051,32 @@ impl Shell {
             serde_json::json!({ "op": "deleteChat", "chatId": chat_id }),
             cx,
         );
-        self.forget_deleted_chat(chat_id, cx);
+        self.forget_deleted_chats(chat_id, cx);
+    }
+
+    /// The chat and the side chats and subagents under it, which the engine
+    /// deletes with it.
+    fn chat_with_descendants(&self, chat_id: String, cx: &Context<Self>) -> Vec<String> {
+        let chats = &self.state.read(cx).chats;
+        let mut found = vec![chat_id];
+        let mut next = 0;
+        while let Some(parent) = found.get(next).cloned() {
+            next += 1;
+            for chat in chats {
+                if chat.parent_chat_id.as_deref() == Some(parent.as_str())
+                    && !found.contains(&chat.id)
+                {
+                    found.push(chat.id.clone());
+                }
+            }
+        }
+        found
+    }
+
+    fn forget_deleted_chats(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        for chat_id in self.chat_with_descendants(chat_id, cx) {
+            self.forget_deleted_chat(chat_id, cx);
+        }
     }
 
     fn forget_deleted_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {

@@ -96,9 +96,10 @@ impl Shell {
             return;
         };
         // Only a chat with its own worktree asks the engine to remove one.
-        let requests: Vec<(String, serde_json::Value)> = chat_ids
+        let requests: Vec<(String, Vec<String>, serde_json::Value)> = chat_ids
             .into_iter()
             .map(|chat_id| {
+                let deleted = self.chat_with_descendants(chat_id.clone(), cx);
                 let params = if self.chat_has_own_worktree(&chat_id, cx) {
                     serde_json::json!({
                         "op": "deleteChat",
@@ -109,16 +110,20 @@ impl Shell {
                 } else {
                     serde_json::json!({ "op": "deleteChat", "chatId": chat_id })
                 };
-                (chat_id, params)
+                (chat_id, deleted, params)
             })
             .collect();
         let task = cx.spawn(async move |this, cx| {
             let mut refused: Vec<(String, String)> = Vec::new();
-            for (chat_id, params) in requests {
+            for (chat_id, deleted, params) in requests {
                 let result = engine.client().call(methods::MUTATE, params).await;
                 let alive = this
                     .update(cx, |shell, cx| match result {
-                        Ok(_) => shell.forget_deleted_chat(chat_id, cx),
+                        Ok(_) => {
+                            for chat_id in deleted {
+                                shell.forget_deleted_chat(chat_id, cx);
+                            }
+                        }
                         Err(error) => refused.push((chat_id, error.to_string())),
                     })
                     .is_ok();
@@ -162,20 +167,21 @@ impl Shell {
     ) -> Option<AnyElement> {
         let confirm = self.delete_confirm.as_ref()?;
         let batch = confirm.chat_ids.len();
-        let (heading, body) = if batch == 1 {
+        let (heading, body) = if let [chat_id] = confirm.chat_ids.as_slice() {
             let title = transcript::single_line(
                 &self
                     .state
                     .read(cx)
                     .chats
                     .iter()
-                    .find(|c| Some(&c.id) == confirm.chat_ids.first())
+                    .find(|c| &c.id == chat_id)
                     .and_then(|c| c.title.clone())
                     .unwrap_or_else(|| "New session".into()),
             );
+            let side_chats = self.chat_with_descendants(chat_id.clone(), cx).len() - 1;
             (
                 "Delete session?".to_owned(),
-                format!("\u{201C}{title}\u{201D} will be permanently deleted. This can\u{2019}t be undone."),
+                single_delete_body(&title, side_chats),
             )
         } else {
             (
@@ -309,4 +315,27 @@ fn refusal_copy(refusal: &WorktreeRefusal, theme: &Theme) -> AnyElement {
             refusal.message.trim_end_matches('.')
         )))
         .into_any_element()
+}
+
+fn single_delete_body(title: &str, side_chats: usize) -> String {
+    let with = match side_chats {
+        0 => String::new(),
+        1 => " with its side chat".to_owned(),
+        n => format!(" with its {n} side chats"),
+    };
+    format!(
+        "\u{201C}{title}\u{201D} will be permanently deleted{with}. This can\u{2019}t be undone."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_delete_body;
+
+    #[test]
+    fn the_confirmation_names_the_side_chats_deleted_with_the_session() {
+        assert!(!single_delete_body("Fix", 0).contains("side chat"));
+        assert!(single_delete_body("Fix", 1).contains("deleted with its side chat."));
+        assert!(single_delete_body("Fix", 3).contains("deleted with its 3 side chats."));
+    }
 }

@@ -694,6 +694,26 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_chats())?)
     }
 
+    /// The side chats and subagents under a chat, nested ones too, each
+    /// parent before its children.
+    pub fn chat_descendants(&self, chat_id: &str) -> Result<Vec<String>, EngineError> {
+        let chats = self.read_chats()?;
+        let mut found = vec![chat_id.to_string()];
+        let mut next = 0;
+        while let Some(parent) = found.get(next).cloned() {
+            next += 1;
+            for chat in &chats {
+                if chat.parent_chat_id.as_deref() == Some(parent.as_str())
+                    && !found.contains(&chat.id)
+                {
+                    found.push(chat.id.clone());
+                }
+            }
+        }
+        found.remove(0);
+        Ok(found)
+    }
+
     pub fn chat_notifies_parent(&self, chat_id: &str) -> Result<bool, EngineError> {
         Ok(self.read(|doc| doc.chat_notifies_parent(chat_id))?)
     }
