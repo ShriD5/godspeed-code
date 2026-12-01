@@ -78,11 +78,21 @@ pub fn finish_snapshot(mut value: Value) -> Value {
     value
 }
 
-/// Decode a native snapshot (any format `image` reads; WebKit hands back
-/// TIFF), fit it within [`PREVIEW_SCREENSHOT_MAX_SIDE`], and return base64
-/// PNG with its size.
+/// [`screenshot_png`] as base64, for the agent's tool result.
 pub fn encode_screenshot(bytes: &[u8]) -> Result<(String, u32, u32), String> {
     use base64::Engine as _;
+    let (png, width, height) = screenshot_png(bytes)?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(png),
+        width,
+        height,
+    ))
+}
+
+/// Decode a native snapshot (any format `image` reads; WebKit hands back
+/// TIFF), fit it within [`PREVIEW_SCREENSHOT_MAX_SIDE`], and return PNG
+/// bytes with their size.
+pub fn screenshot_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("unreadable screenshot: {e}"))?;
@@ -109,11 +119,7 @@ pub fn encode_screenshot(bytes: &[u8]) -> Result<(String, u32, u32), String> {
     image
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|e| format!("could not encode the screenshot: {e}"))?;
-    Ok((
-        base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
-        image.width(),
-        image.height(),
-    ))
+    Ok((png.into_inner(), image.width(), image.height()))
 }
 
 #[cfg(test)]

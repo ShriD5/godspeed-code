@@ -84,10 +84,16 @@ pub enum BrowserEvent {
     },
     /// The user pressed Stop on the "Agent is using the preview" strip.
     AgentStopped,
+    /// The user captured the visible page for the chat (PNG bytes).
+    Screenshot(Vec<u8>),
 }
 
 /// How long the "Agent is using the preview" strip lingers after an action.
 const AGENT_LINGER: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long a capture waits for WebKit's snapshot.
+#[cfg(target_os = "macos")]
+const CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Agent control of a tab (`preview_*` tools).
 #[derive(Default)]
@@ -201,6 +207,8 @@ pub struct BrowserSurface {
     annotation: Option<AnnotationSession>,
     #[cfg(target_os = "macos")]
     resize_inset: gpui::Pixels,
+    #[cfg(target_os = "macos")]
+    capture: Option<gpui::Task<()>>,
     #[cfg(any(target_os = "macos", windows))]
     right_occlusion: gpui::Pixels,
     _input_sub: Subscription,
@@ -287,6 +295,8 @@ impl BrowserSurface {
             annotation: None,
             #[cfg(target_os = "macos")]
             resize_inset: gpui::px(0.0),
+            #[cfg(target_os = "macos")]
+            capture: None,
             #[cfg(any(target_os = "macos", windows))]
             right_occlusion: gpui::px(0.0),
             _input_sub: input_sub,
@@ -586,6 +596,66 @@ impl BrowserSurface {
         {
             false
         }
+    }
+
+    /// Capturing needs WebKit's snapshot of an embedded, loaded page.
+    pub fn can_capture(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.can_annotate() && self.capture.is_none()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Snapshot the visible page and hand it to the chat as a PNG.
+    pub fn capture_to_chat(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.can_capture() {
+                return;
+            }
+            let Some(native) = &self.native else {
+                return;
+            };
+            let (tx, rx) = futures::channel::oneshot::channel();
+            native.snapshot(Box::new(move |result| {
+                let _ = tx.send(result);
+            }));
+            self.capture = Some(cx.spawn(async move |this, cx| {
+                let deadline = cx.background_executor().timer(CAPTURE_TIMEOUT);
+                let png = match futures::future::select(rx, deadline).await {
+                    futures::future::Either::Left((Ok(Ok(bytes)), _)) => {
+                        cx.background_executor()
+                            .spawn(async move { agent::screenshot_png(&bytes) })
+                            .await
+                    }
+                    futures::future::Either::Left((Ok(Err(error)), _)) => Err(error),
+                    futures::future::Either::Left((Err(_), _)) => Err("the page closed".to_owned()),
+                    futures::future::Either::Right(_) => {
+                        Err("the page did not render in time".to_owned())
+                    }
+                };
+                this.update(cx, |this, cx| {
+                    this.capture = None;
+                    match png {
+                        Ok((png, _, _)) => cx.emit(BrowserEvent::Screenshot(png)),
+                        Err(error) => {
+                            this.validation = Some(format!("Could not capture the page: {error}"))
+                        }
+                    }
+                    cx.emit(BrowserEvent::Changed);
+                    cx.notify();
+                })
+                .ok();
+            }));
+            cx.emit(BrowserEvent::Changed);
+            cx.notify();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
     }
 
     pub fn toggle_annotation(&mut self, cx: &mut Context<Self>) {

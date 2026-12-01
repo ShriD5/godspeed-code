@@ -85,7 +85,9 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Terminal | Right-click menu: copy, paste, select all, jump to latest, add selection to chat | `apps/web/src/components/ThreadTerminalDrawer.tsx` (context menu items) | MISSING: right-click goes to the PTY or nowhere (`terminal/panel.rs` `on_other_mouse_down`) | med |
 | Terminal | Clickable links and file paths in terminal output | `apps/web/src/components/ThreadTerminalDrawer.tsx` ("Unable to open link", "Unable to open path") | MISSING: no link detection in `crates/ui/src/terminal/` | med |
 | Terminal | Add terminal selection or output to the composer | `apps/web/src/components/chat/ComposerPendingTerminalContexts.tsx`; `ThreadTerminalDrawer.tsx` ("Add to chat") | MISSING | med |
-| Browser | Device viewports: phone and tablet presets, rotate, drag to resize | `apps/web/src/components/browser/BrowserDeviceToolbar.tsx`; `BrowserViewportResizeHandles.tsx` | MISSING: browser toolbar is back, forward, reload, address, external, annotate (`crates/ui/src/browser/view.rs`) | med |
+| Browser | Device viewports: phone and tablet presets, rotate, drag to resize | `apps/web/src/components/browser/BrowserDeviceToolbar.tsx`; `BrowserViewportResizeHandles.tsx` | MISSING: browser toolbar is back, forward, reload, address, annotate, screenshot, external (`crates/ui/src/browser/view.rs`) | med |
+| Browser | Attach a page capture to the chat | `apps/web/src/components/preview/PreviewView.tsx` ("Attach to chat", `9c71170305`) | DONE: Screenshot to chat button (`crates/ui/src/browser/view.rs`); see Done | med |
+| Chat | Whitespace-only or empty replies show "(empty response)" | `apps/web/src/components/chat/TimelineAssistantRows.tsx` (`f58dcc2f9f`) | MISSING: an empty final reply renders nothing | low |
 | Browser | Record the browser with key and mouse overlays; set frame rate | `apps/desktop/src/preview/RecordingCursor.ts`; `RecordingInput.ts`; `settingsSearch.ts` ("Browser recording frame rate") | MISSING | med |
 | Browser | Zoom the page: in, out, reset (Mod+=, Mod+-, Mod+0) and default zoom | `packages/shared/src/keybindings.ts` (`preview.zoomIn`); `apps/web/src/components/preview/ZoomIndicator.tsx` | MISSING | low |
 | Browser | Force the page light or dark | `settingsSearch.ts` ("Default browser appearance") | MISSING | low |
@@ -221,6 +223,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
+| Screenshot to chat: a browser toolbar button captures the visible preview page and stages it as the draft's next image (macOS) | #131 |
 | Regenerate a chat's title from its whole conversation (chat menu and command palette) | #106 |
 | Markdown file previews hide a leading YAML frontmatter block (SKILL.md, agent files) instead of showing it as a rule and a heading; task toggles and line comments keep their offsets | #105 |
 | Claude approval, question and MCP form cards close when Claude withdraws the request (a PermissionRequest hook answered it), and the request gets no stale answer | #101 |
