@@ -1931,7 +1931,8 @@ impl Tools {
                         }
                     }
                     anyhow::ensure!(
-                        !decision.approves() || mode.is_some_and(|m| m.covers(approval)),
+                        !decision.approves()
+                            || mode.is_some_and(|m| m.covers(approval, chat.cwd.as_deref())),
                         "Your chat runs in {}, which doesn't allow approving \"{}\" for another agent. Decline it or leave it for the user.",
                         mode.map_or("no Godspeed chat", |m| m.label()),
                         approval.title
@@ -3099,11 +3100,24 @@ mod tests {
         let question =
             zeron_proto::ApprovalRequest::new(zeron_proto::ApprovalKind::Command, "Run the deploy")
                 .into_question("q-1");
-        let edit = zeron_proto::ApprovalRequest::new(
-            zeron_proto::ApprovalKind::FileChange,
-            "Edit src/lib.rs",
-        )
-        .into_question("q-2");
+        let edit = {
+            let mut request = zeron_proto::ApprovalRequest::new(
+                zeron_proto::ApprovalKind::FileChange,
+                "Edit src/lib.rs",
+            );
+            request.paths = vec!["src/lib.rs".into()];
+            request.into_question("q-2")
+        };
+        // An edit outside the asking chat's folder is past what the edit
+        // modes let through on their own.
+        let outside = {
+            let mut request = zeron_proto::ApprovalRequest::new(
+                zeron_proto::ApprovalKind::FileChange,
+                "Edit ~/.zshrc",
+            );
+            request.paths = vec!["/home/u/.zshrc".into()];
+            request.into_question("q-5")
+        };
         World {
             extra_chats: vec![json!({
                 "id": "chat-boss-3", "deviceId": "dev-local", "title": "Boss",
@@ -3115,7 +3129,7 @@ mod tests {
             transcript: Some(json!([
                 { "id": "a1", "role": "assistant", "createdAt": 2, "deviceId": "dev-local",
                   "status": "streaming",
-                  "parts": [{ "kind": "input", "id": "in-req-1", "requestId": "req-1", "questions": [question, edit, ls, pick],
+                  "parts": [{ "kind": "input", "id": "in-req-1", "requestId": "req-1", "questions": [question, edit, ls, pick, outside],
                               "resolved": false }] }
             ])),
             conductor,
@@ -3143,6 +3157,11 @@ mod tests {
             .call("respond_to_input", answer("q-2", "approve"))
             .await
             .unwrap();
+        let err = tools
+            .call("respond_to_input", answer("q-5", "Approve"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Auto-accept edits"), "{err}");
         tools
             .call("respond_to_input", answer("q-1", "Decline"))
             .await
