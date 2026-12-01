@@ -69,7 +69,14 @@ struct StubState {
     token_ttl: AtomicUsize,
     /// org_id claim for exchange-minted tokens ("" = none).
     exchange_org: Mutex<String>,
+    /// Answer exchange/refresh like an invite-only edge refusing the user.
+    invite_only: AtomicBool,
+    /// POST /auth/orgs answers 409 with this body ("" = creates `org_new`).
+    create_org_conflict: Mutex<String>,
 }
+
+const INVITE_ONLY_BODY: &str =
+    r#"{"error":"invite_only","message":"Godspeed Code cloud sync is invite-only for now."}"#;
 
 struct StubEdge {
     port: u16,
@@ -175,6 +182,10 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
                 return;
             }
             let n = state.exchanges.fetch_add(1, Ordering::SeqCst) + 1;
+            if state.invite_only.load(Ordering::SeqCst) {
+                respond(&mut stream, "403 Forbidden", INVITE_ONLY_BODY).await;
+                return;
+            }
             if state.block_exchange.load(Ordering::SeqCst) {
                 state.exchange_started.notify_one();
                 state.release_exchange.notified().await;
@@ -214,6 +225,10 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
                 respond(&mut stream, &format!("{status} Unavailable"), "{}").await;
                 return;
             }
+            if state.invite_only.load(Ordering::SeqCst) {
+                respond(&mut stream, "403 Forbidden", INVITE_ONLY_BODY).await;
+                return;
+            }
             if refresh_token == "dead" {
                 respond(&mut stream, "401 Unauthorized", r#"{"error":"revoked"}"#).await;
                 return;
@@ -238,7 +253,12 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
             .await;
         }
         ("POST", "/auth/orgs") => {
-            respond(&mut stream, "200 OK", r#"{"organizationId":"org_new"}"#).await;
+            let conflict = state.create_org_conflict.lock().expect("lock").clone();
+            if conflict.is_empty() {
+                respond(&mut stream, "200 OK", r#"{"organizationId":"org_new"}"#).await;
+            } else {
+                respond(&mut stream, "409 Conflict", &conflict).await;
+            }
         }
         _ => respond(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#).await,
     }
@@ -284,11 +304,20 @@ async fn wait_for<T: Clone + PartialEq>(
 // Tests
 // ---------------------------------------------------------------------------
 
+#[test]
+fn no_sign_in_without_workos_or_an_explicit_bearer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(AuthConfig::new("http://127.0.0.1:1", dir.path()));
+    assert!(!auth.workos_enabled());
+    assert!(matches!(auth.state(), AuthState::SignedOut));
+}
+
 #[tokio::test]
 async fn dev_mode_is_signed_in_with_configured_bearer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = AuthConfig::new("http://127.0.0.1:1", dir.path());
     config.dev_user_id = "wing-dev".into();
+    config.explicit_dev_bearer = true;
     let auth = Auth::new(config);
     assert!(!auth.workos_enabled());
     assert!(!auth.loaded_workos_session());
@@ -395,6 +424,39 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
     auth.sign_out();
     assert_eq!(auth.state(), AuthState::SignedOut);
     assert!(!session_file.exists());
+}
+
+#[tokio::test]
+async fn creating_a_second_org_continues_in_the_first() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let url = auth.start_headless_sign_in();
+    let state = query_param(&url, "state").expect("state");
+    auth.complete_sign_in(&format!("{state}.codeX"))
+        .await
+        .expect("sign in");
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }));
+
+    // Another request of ours is still creating it: say so, stay at the gate.
+    *edge.state.create_org_conflict.lock().expect("lock") =
+        r#"{"error":"org_exists","organizationId":null}"#.into();
+    let pending = auth.create_org("Acme").await.expect_err("in flight");
+    assert!(
+        pending.to_string().contains("still being created"),
+        "{pending}"
+    );
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }));
+
+    // We already created one: continue in it.
+    *edge.state.create_org_conflict.lock().expect("lock") =
+        r#"{"error":"org_exists","organizationId":"org_mine"}"#.into();
+    auth.create_org("Acme again")
+        .await
+        .expect("lands in the existing org");
+    assert!(
+        matches!(auth.state(), AuthState::SignedIn { org_id: Some(org), .. } if org == "org_mine")
+    );
 }
 
 #[tokio::test]
@@ -730,6 +792,65 @@ async fn an_old_refresh_cannot_report_signed_out_after_a_new_sign_in() {
                 .unwrap();
         assert_eq!(stored["refreshToken"], "refresh-1");
     }
+}
+
+#[tokio::test]
+async fn invite_only_refusal_reaches_headless_sign_in() {
+    let edge = StubEdge::start().await;
+    edge.state.invite_only.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let url = auth.start_headless_sign_in();
+    let state = query_param(&url, "state").expect("state param");
+    let err = auth
+        .complete_sign_in(&format!("{state}.code123"))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        err.to_string(),
+        "Godspeed Code cloud sync is invite-only for now."
+    );
+    assert_eq!(auth.state(), AuthState::SignedOut);
+    assert!(!dir.path().join("session.json").exists());
+}
+
+#[tokio::test]
+async fn invite_only_refusal_sends_the_browser_to_the_edge_page() {
+    let edge = StubEdge::start().await;
+    edge.state.invite_only.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let url = auth.start_sign_in().await.expect("authorize url");
+    let redirect = query_param(&url, "redirect_uri").expect("redirect");
+    let state = query_param(&url, "state").expect("state");
+    let callback: String = redirect.replace("%3A", ":").replace("%2F", "/");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let res = client
+        .get(format!("{callback}?code=abc&state={state}"))
+        .send()
+        .await
+        .expect("cb");
+    assert_eq!(res.status().as_u16(), 303);
+    assert_eq!(
+        res.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some(format!("{}/auth/invite-only", edge.url()).as_str())
+    );
+    assert_eq!(auth.state(), AuthState::SignedOut);
+}
+
+#[tokio::test]
+async fn invite_only_refresh_signs_out() {
+    let edge = StubEdge::start().await;
+    edge.state.invite_only.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = persisted_auth(&edge, dir.path());
+    assert!(auth.state().is_signed_in());
+    assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
+    assert_eq!(auth.state(), AuthState::SignedOut);
+    assert!(!dir.path().join("session.json").exists());
 }
 
 #[tokio::test]

@@ -12,22 +12,35 @@
 //!   [`schedule`] for misfire grace and backlog collapse. A fire is skipped
 //!   while the agent's previous run is active, run keys (agent + trigger +
 //!   scheduled time) make every fire idempotent, and three consecutive
-//!   failures pause the agent with the reason recorded.
+//!   failures pause the agent with the reason recorded. A run stopped on a
+//!   usage limit is Limited, not failed: it never counts toward the pause,
+//!   and the agent's fires wait until the limit resets (fires due meanwhile
+//!   run at the reset rather than being skipped as misfires).
 //! - **Approvals wait.** A run parked on an approval shows `needs-approval`
 //!   in the inbox until someone answers in the chat. Nothing here answers or
 //!   denies on the user's behalf.
 //! - **Memory.** `{data_dir}/agents/{id}/MEMORY.md` is injected into every
 //!   run's prompt, and the agent is told it may update the file.
 //!
-//! Not yet: GitHub event triggers (use the webhook trigger with a GitHub
-//! webhook for now) and chat channels such as Telegram.
+//! Telegram fronts these agents in [`crate::telegram`]. Not yet: GitHub
+//! event triggers (use the webhook trigger with a GitHub webhook for now).
 
 mod prompt;
 mod schedule;
 mod store;
 
+/// Preview a trigger's first fire after `now` with the engine's own
+/// validation (see [`schedule::preview_next_fire`]).
+pub fn preview_next_fire(
+    trigger: &zeron_proto::agents::AgentTrigger,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    schedule::preview_next_fire(trigger, now)
+}
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -67,6 +80,8 @@ const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(2);
 /// A steady stream of writes still fires at least this often.
 const MAX_DEBOUNCE: Duration = Duration::from_secs(30);
 const SUMMARY_CHARS: usize = 280;
+/// How long a limited agent waits when nothing names the reset.
+const LIMIT_WAIT_UNKNOWN: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 const BUSY_SKIP: &str = "Skipped: the previous run was still active";
 /// Path segments whose churn never wakes a file-watch agent.
 const IGNORED_SEGMENTS: [&str; 4] = [".git", "node_modules", "target", ".DS_Store"];
@@ -112,6 +127,8 @@ struct Inner {
 struct FileWatchTask {
     roots: Vec<PathBuf>,
     debounce: Duration,
+    /// Per root: the OS watch is installed (its go-live rescan arrived).
+    live: Arc<[AtomicBool]>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -299,6 +316,20 @@ impl Agents {
         self.inner.revision.subscribe()
     }
 
+    /// Whether every file-watch trigger of `agent_id` has its OS watch
+    /// installed, so a change made now is seen. False while the watch hub is
+    /// still applying a registration, and for agents without file watches.
+    pub fn file_watches_live(&self, agent_id: &str) -> bool {
+        let prefix = format!("{agent_id}:");
+        let watches = lock(&self.inner.watches);
+        let mut tasks = watches
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .peekable();
+        tasks.peek().is_some()
+            && tasks.all(|(_, task)| task.live.iter().all(|root| root.load(Ordering::Acquire)))
+    }
+
     pub fn list(&self) -> Result<Vec<AgentSummary>, EngineError> {
         let now = self.inner.clock.now();
         self.inner
@@ -430,6 +461,28 @@ impl Agents {
         self.inner.store.list_runs(filter)
     }
 
+    /// [`Self::owns_chat`] through a weak handle, for hooks that must not
+    /// keep the agents graph (and the sessions engine it holds) alive.
+    pub fn owns_chat_probe(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move |chat_id| {
+            weak.upgrade()
+                .is_some_and(|inner| Agents { inner }.owns_chat(chat_id))
+        })
+    }
+
+    /// The chat was created by one of this device's agent runs.
+    pub fn owns_chat(&self, chat_id: &str) -> bool {
+        self.inner
+            .store
+            .list_runs(&AgentRunFilter {
+                chat_id: Some(chat_id.to_owned()),
+                include_archived: true,
+                ..Default::default()
+            })
+            .is_ok_and(|runs| !runs.is_empty())
+    }
+
     pub fn mark_runs(
         &self,
         ids: &[String],
@@ -482,13 +535,13 @@ impl Agents {
             .iter()
             .any(|t| matches!(t, AgentTrigger::Webhook))
         {
-            return conflict("this agent has no webhook trigger".into());
+            return conflict("this zoomie has no webhook trigger".into());
         }
         if !agent.draft.enabled {
-            return conflict("agent is disabled".into());
+            return conflict("zoomie is disabled".into());
         }
         if let Some(reason) = &agent.paused_reason {
-            return conflict(format!("agent is paused: {reason}"));
+            return conflict(format!("zoomie is paused: {reason}"));
         }
         let now = inner.clock.now();
         // Senders that retry (GitHub, most queues) name each delivery; reuse
@@ -531,7 +584,7 @@ impl Inner {
     fn agent(&self, id: &str) -> Result<StoredAgent, EngineError> {
         self.store
             .agent(id)?
-            .ok_or_else(|| failed(format!("no such agent: {id}")))
+            .ok_or_else(|| failed(format!("no such zoomie: {id}")))
     }
 
     /// Anchor every timer trigger without state at `now`, so the schedule
@@ -587,13 +640,13 @@ impl Inner {
             )));
         }
         if draft.name.is_empty() {
-            return Err(failed("Give the agent a name"));
+            return Err(failed("Give the zoomie a name"));
         }
         if draft.name.chars().count() > 80 {
-            return Err(failed("Agent names are at most 80 characters"));
+            return Err(failed("Zoomie names are at most 80 characters"));
         }
         if draft.instructions.trim().is_empty() {
-            return Err(failed("Write the agent's instructions"));
+            return Err(failed("Write the zoomie's instructions"));
         }
         draft.model = draft.model.filter(|m| !m.trim().is_empty());
         if !self
@@ -610,10 +663,10 @@ impl Inner {
         let space = self
             .workspace
             .space(&draft.space_id)?
-            .ok_or_else(|| failed("Pick a workspace for the agent"))?;
+            .ok_or_else(|| failed("Pick a workspace for the zoomie"))?;
         if space.device_id != self.device_id {
             return Err(failed(
-                "The workspace must be on the device that runs the agent",
+                "The workspace must be on the device that runs the zoomie",
             ));
         }
         let mut webhooks = 0;
@@ -644,7 +697,7 @@ impl Inner {
             }
         }
         if webhooks > 1 {
-            return Err(failed("An agent has a single webhook URL"));
+            return Err(failed("A zoomie has a single webhook URL"));
         }
         Ok((draft, space.path))
     }
@@ -672,6 +725,9 @@ impl Inner {
                     next_fire_at = Some(next_fire_at.map_or(next, |cur| cur.min(next)));
                 }
             }
+        }
+        if let Some(until) = self.store.limited_until(&agent.id)?.filter(|u| *u > now) {
+            next_fire_at = next_fire_at.map(|next| next.max(until));
         }
         let webhook_path = format!("/hooks/agents/{}/{}", agent.id, agent.webhook_token);
         Ok(AgentSummary {
@@ -729,11 +785,20 @@ impl Inner {
             if !agent.draft.enabled || agent.paused_reason.is_some() {
                 continue;
             }
+            // Out of usage: nothing fires before the reset.
+            let limited_until = self.store.limited_until(&agent.id).ok().flatten();
+            if let Some(until) = limited_until.filter(|until| *until > now) {
+                note(Some(until));
+                continue;
+            }
             for trigger in &agent.draft.triggers {
                 let Ok(Some(schedule)) = Schedule::parse(trigger) else {
                     continue;
                 };
-                match self.tick_trigger(&agent, trigger, &schedule, now).await {
+                match self
+                    .tick_trigger(&agent, trigger, &schedule, now, limited_until)
+                    .await
+                {
                     Ok(next) => note(next),
                     Err(err) => {
                         tracing::warn!(agent = %agent.id, %err, "agents: trigger tick failed");
@@ -750,6 +815,7 @@ impl Inner {
         trigger: &AgentTrigger,
         schedule: &Schedule,
         now: DateTime<Utc>,
+        limited_until: Option<DateTime<Utc>>,
     ) -> Result<Option<DateTime<Utc>>, EngineError> {
         let key = trigger_key(trigger);
         let mut state = match self.store.trigger_state(&agent.id, &key)? {
@@ -769,10 +835,16 @@ impl Inner {
                 scheduled_at,
                 collapsed,
             } => (scheduled_at, collapsed, false),
+            // A fire that fell due while the agent waited out a usage limit
+            // was deferred, not missed: it runs now that the limit reset.
             Due::Missed {
                 scheduled_at,
                 collapsed,
-            } => (scheduled_at, collapsed, true),
+            } => (
+                scheduled_at,
+                collapsed,
+                !limited_until.is_some_and(|until| scheduled_at <= until),
+            ),
         };
         let run_key = format!("{}:{key}:{}", agent.id, scheduled_at.timestamp_millis());
         let kind = trigger_kind(trigger);
@@ -924,7 +996,7 @@ impl Inner {
                 })?,
         };
         if space.device_id != self.device_id {
-            return Err(failed("The agent's workspace is on another device"));
+            return Err(failed("The zoomie's workspace is on another device"));
         }
         let memory_path = self.ensure_memory(agent)?;
         let memory = std::fs::read_to_string(&memory_path).unwrap_or_default();
@@ -948,6 +1020,7 @@ impl Inner {
             writable_roots: vec![self.agent_dir(&agent.id).to_string_lossy().into_owned()],
         };
         let config = ChatConfig {
+            instance: None,
             harness: agent.draft.harness,
             model: agent.draft.model.clone(),
             reasoning: agent.draft.reasoning,
@@ -974,6 +1047,7 @@ impl Inner {
             &chat_id,
             SessionCommandPayload::Run {
                 request: RunRequest {
+                    instance: None,
                     prompt,
                     harness: Some(agent.draft.harness),
                     model: agent.draft.model.clone(),
@@ -988,6 +1062,7 @@ impl Inner {
                     // The host injects Godspeed's MCP server itself.
                     mcp: None,
                     access: Some(access),
+                    env: Default::default(),
                 },
                 message_id: new_id(),
             },
@@ -1019,6 +1094,17 @@ impl Inner {
                         seen_active = true;
                         self.set_status(&mut run, AgentRunStatus::NeedsApproval);
                     }
+                    SessionStatus::Errored
+                        if let Some(limit) = self
+                            .workspace
+                            .chat(&chat_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|chat| chat.limit) =>
+                    {
+                        self.finish_limited(&mut run, &limit);
+                        return;
+                    }
                     SessionStatus::Idle | SessionStatus::Errored => {
                         let errored = session.status == SessionStatus::Errored;
                         // Watches coalesce, so a fast turn can go straight
@@ -1049,7 +1135,7 @@ impl Inner {
                     self.finish(
                         &mut run,
                         AgentRunStatus::Failed,
-                        Some("The run never started (is the agent's harness installed?)".into()),
+                        Some("The run never started (is the zoomie's provider installed?)".into()),
                     );
                     return;
                 }
@@ -1157,6 +1243,38 @@ impl Inner {
         self.wake.notify_one();
     }
 
+    /// The run stopped on a usage limit: recorded as Limited, kept out of
+    /// the failure streak, and the agent's fires wait for the reset.
+    fn finish_limited(&self, run: &mut AgentRun, limit: &zeron_proto::ChatLimit) {
+        let now = self.clock.now();
+        let until = limit
+            .reset_at
+            .filter(|at| *at > now)
+            .unwrap_or(now + LIMIT_WAIT_UNKNOWN);
+        run.status = AgentRunStatus::Limited;
+        run.summary = Some(match limit.reset_at {
+            Some(at) => format!(
+                "Usage limit reached. The next run waits for the reset at {}",
+                at.format("%Y-%m-%d %H:%M UTC")
+            ),
+            None => format!(
+                "Usage limit reached. The next run waits {} (no reset time was given)",
+                human_duration(LIMIT_WAIT_UNKNOWN)
+            ),
+        });
+        run.finished_at = Some(now);
+        run.read = false;
+        if let Err(err) = self.store.update_run(run) {
+            tracing::warn!(run = %run.id, %err, "agents: limited run not saved");
+        }
+        if let Err(err) = self.store.set_limited_until(&run.agent_id, Some(until)) {
+            tracing::warn!(agent = %run.agent_id, %err, "agents: limit wait not saved");
+        }
+        tracing::info!(agent = %run.agent_id, %until, "agents: run usage-limited; fires wait for the reset");
+        self.revision.send_modify(|rev| *rev += 1);
+        self.wake.notify_one();
+    }
+
     // ── file watch ────────────────────────────────────────────────────────
 
     /// Bring the file watches in line with the stored agents: one debounced
@@ -1215,9 +1333,11 @@ impl Inner {
             let inner = self.clone();
             let task_roots = roots.clone();
             let trigger = key.clone();
+            let live: Arc<[AtomicBool]> = roots.iter().map(|_| AtomicBool::new(false)).collect();
+            let task_live = live.clone();
             let task = tokio::spawn(async move {
                 inner
-                    .watch_files(agent_id, trigger, task_roots, debounce)
+                    .watch_files(agent_id, trigger, task_roots, debounce, task_live)
                     .await;
             });
             watches.insert(
@@ -1225,6 +1345,7 @@ impl Inner {
                 FileWatchTask {
                     roots,
                     debounce,
+                    live,
                     task,
                 },
             );
@@ -1237,6 +1358,7 @@ impl Inner {
         watch_key: String,
         roots: Vec<PathBuf>,
         debounce: Duration,
+        live: Arc<[AtomicBool]>,
     ) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
         let registering = roots.clone();
@@ -1245,12 +1367,18 @@ impl Inner {
             let hub = FsWatchHub::global();
             registering
                 .iter()
-                .map(|root| {
+                .enumerate()
+                .map(|(index, root)| {
                     let tx = tx.clone();
+                    let live = live.clone();
                     hub.watch(root, notify::RecursiveMode::Recursive, move |event| {
-                        // The hub's go-live rescan is not a change.
-                        if event.need_rescan() || matches!(event.kind, notify::EventKind::Access(_))
-                        {
+                        // The hub's go-live rescan is not a change; it says the
+                        // OS watch is installed.
+                        if event.need_rescan() {
+                            live[index].store(true, Ordering::Release);
+                            return;
+                        }
+                        if matches!(event.kind, notify::EventKind::Access(_)) {
                             return;
                         }
                         for path in &event.paths {

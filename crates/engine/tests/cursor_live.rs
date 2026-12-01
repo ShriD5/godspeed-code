@@ -73,6 +73,7 @@ fn start(core: &EngineCore, cwd: &std::path::Path, prompt: String) {
             SessionCommandPayload::Run {
                 message_id: uuid::Uuid::new_v4().to_string(),
                 request: RunRequest {
+                    instance: None,
                     mcp: None,
                     prompt,
                     harness: Some(HarnessId::Cursor),
@@ -86,6 +87,7 @@ fn start(core: &EngineCore, cwd: &std::path::Path, prompt: String) {
                     worktree: None,
                     resume: None,
                     access: None,
+                    env: Default::default(),
                 },
             },
         )

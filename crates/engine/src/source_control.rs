@@ -3,8 +3,19 @@
 //! Process execution and provider calls intentionally live outside this layer so
 //! remote parsing and head selector construction remain deterministic and testable.
 
+#[path = "source_control_actions.rs"]
+mod actions;
 #[path = "source_control_review_threads.rs"]
 mod review_threads;
+
+pub(crate) use actions::{
+    FAILED_LOG_CAP, parse_merge_options as parse_merge_options_value, trim_log_tail,
+};
+
+/// The canonical form of a GitHub pull request URL, or `None`.
+pub(crate) fn validated_pull_request_url_public(raw: &str) -> Option<String> {
+    validated_pull_request_url(raw).ok()
+}
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1096,6 +1107,10 @@ pub enum GitHubWriteError {
     Timeout,
     #[error("gh: {0}")]
     Failed(String),
+    /// GitHub refused a pull request action; the text already leads with
+    /// the reason in plain words and quotes `gh` below it.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// What `gh pr create` should open.
@@ -2269,7 +2284,11 @@ struct SystemProcessRunner;
 #[async_trait]
 impl ProcessRunner for SystemProcessRunner {
     async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
-        let mut command = tokio::process::Command::new(&request.program);
+        let mut command = if request.program == "git" {
+            tokio::process::Command::new(crate::git_program::git_program())
+        } else {
+            tokio::process::Command::new(&request.program)
+        };
         if request.program == "gh" {
             zeron_harness::compose_login_shell_path(&mut command);
         }
@@ -2295,8 +2314,15 @@ impl ProcessRunner for SystemProcessRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
+        // `spawn` blocks its thread, and on Windows the standard library runs
+        // every process creation in the engine behind one lock. On a runtime
+        // worker, one slow `CreateProcessW` (often over half a second) parks
+        // every other worker queued behind it, and the engine stops answering
+        // anything. On the blocking pool only these launches wait. If this
+        // call is dropped first, the finished spawn's child drops and is killed.
+        let mut child = tokio::task::spawn_blocking(move || command.spawn())
+            .await
+            .map_err(|_| ProcessRunError::Spawn(io::ErrorKind::Other))?
             .map_err(|error| ProcessRunError::Spawn(error.kind()))?;
         let stdout = child.stdout.take().ok_or(ProcessRunError::Io)?;
         let stderr = child.stderr.take().ok_or(ProcessRunError::Io)?;

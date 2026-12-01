@@ -18,3 +18,6 @@ CLAUDE.md
 # Icon drafts: only the chosen source is tracked
 design/icon/*
 !design/icon/sp-electric.jpg
+!design/icon/godspeed-icon-3.png
+!design/icon/godspeed-icon-hermes-gold.png
+design/speedster/raw/

@@ -145,6 +145,7 @@ where
 
 fn run_request(prompt: &str) -> RunRequest {
     RunRequest {
+        instance: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -158,6 +159,7 @@ fn run_request(prompt: &str) -> RunRequest {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     }
 }
 
@@ -463,6 +465,7 @@ async fn claim_resolves_a_worktree_cwd_to_the_repo_root_space() {
         .expect("create space");
 
     let request = RunRequest {
+        instance: None,
         cwd: wt.to_string_lossy().into_owned(),
         ..run_request("go do it")
     };
@@ -496,6 +499,7 @@ async fn claimed_chat_row_records_the_run_harness() {
     let core = assemble(dir.path(), "dev-a");
 
     let request = RunRequest {
+        instance: None,
         harness: Some(HarnessId::Cursor),
         ..run_request("go do it")
     };
@@ -564,6 +568,7 @@ async fn chat_config_selects_the_run_harness() {
             Some("space-cfg"),
             None,
             Some(ChatConfig {
+                instance: None,
                 harness: HarnessId::Cursor,
                 model: None,
                 reasoning: None,
@@ -719,6 +724,8 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 harness_session_id: Some("hs-9".into()),
                 room_gen: None,
                 parent_chat_id: None,
+                limit: None,
+                lifecycle: Default::default(),
                 harness_session_cwd: Some("/tmp/legacy".into()),
                 space_id: Some("space-legacy".into()),
                 last_seen_at: Some(now),

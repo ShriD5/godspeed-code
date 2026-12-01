@@ -14,6 +14,23 @@ use zeron_proto::{
 
 use crate::theme::Theme;
 
+/// Pull requests this device's engine is watching; their badges wear an eye.
+static WATCHED: std::sync::LazyLock<std::sync::RwLock<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn set_watched_pull_requests(urls: impl IntoIterator<Item = String>) {
+    let mut watched = WATCHED.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    watched.clear();
+    watched.extend(urls);
+}
+
+pub(crate) fn is_watched_pull_request(url: &str) -> bool {
+    WATCHED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(url)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChangeRequestBadgeTone {
     Open,
@@ -67,6 +84,7 @@ impl Render for ChangeRequestTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let card = div()
+            .debug_selector(|| "change-request-tooltip".into())
             .max_w(px(320.0))
             .px(px(9.0))
             .py(px(7.0))
@@ -104,6 +122,8 @@ impl Render for ChangeRequestTooltip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChangeRequestBadgeSurface {
     Sidebar,
+    /// A sidebar session row supplies the PR details in its hover card.
+    SessionRow,
     Composer,
 }
 
@@ -192,9 +212,21 @@ fn render_badge_model(
     let color = model.tone.color(theme);
     let tooltip_model = model.clone();
     let composer = surface == ChangeRequestBadgeSurface::Composer;
-    let accessible_label = format!("Open pull request {}: {}", model.number, model.title);
+    let watched = is_watched_pull_request(&url);
+    let accessible_label = if watched {
+        format!(
+            "Open pull request {}: {} (watched)",
+            model.number, model.title
+        )
+    } else {
+        format!("Open pull request {}: {}", model.number, model.title)
+    };
 
     div()
+        .debug_selector({
+            let id = id.clone();
+            move || format!("pull-request-badge-{id}")
+        })
         .id(id)
         .h(px(if composer { 20.0 } else { 16.0 }))
         .flex_none()
@@ -219,14 +251,20 @@ fn render_badge_model(
                     cx.stop_propagation();
                     crate::pull_request_detail::open_on_device(&url, device.clone(), window, cx);
                 })
-                .tooltip(move |_, cx| {
+        })
+        // Sidebar rows spell the pull request out in their hover card.
+        .when(
+            interactive && surface != ChangeRequestBadgeSurface::SessionRow,
+            |el| {
+                el.tooltip(move |_, cx| {
                     cx.new(|_| ChangeRequestTooltip {
                         model: tooltip_model.clone(),
                     })
                     .into()
                 })
                 .tooltip_show_delay(std::time::Duration::from_millis(350))
-        })
+            },
+        )
         .child(
             crate::icons::icon(crate::icons::PULL_REQUEST)
                 .size(px(if composer { 11.0 } else { 10.0 }))
@@ -239,6 +277,16 @@ fn render_badge_model(
                 .font_family(theme.font_mono.clone())
                 .child(crate::popover::search_highlight(model.number, query, theme)),
         )
+        // Watched: failed checks, reviews and conflicts wake the chat.
+        .when(watched, |el| {
+            el.child(
+                crate::icons::icon(crate::icons::EYE)
+                    .debug_selector(|| "pull-request-badge-watched".into())
+                    .size(px(if composer { 11.0 } else { 10.0 }))
+                    .flex_none()
+                    .text_color(color.opacity(0.85)),
+            )
+        })
         .into_any_element()
 }
 
@@ -448,6 +496,8 @@ mod tests {
             harness_session_id: None,
             harness_session_cwd: None,
             parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
             space_id: Some("space".into()),
             last_seen_at: None,
             room_gen: None,

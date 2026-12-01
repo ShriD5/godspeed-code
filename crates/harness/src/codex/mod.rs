@@ -125,6 +125,9 @@ fn codex_mcp_overrides(mcp: &zeron_proto::McpServer) -> Vec<(String, Value)> {
         (key("command"), mcp.command.clone().into()),
         (key("args"), json!(mcp.args)),
         (key("env"), json!(mcp.env)),
+        // `never` forbids approval prompts; explicitly approve our injected
+        // server's tools so Codex does not reject calls that need approval.
+        (key("default_tools_approval_mode"), "approve".into()),
     ]
 }
 
@@ -782,6 +785,7 @@ impl CodexHarness {
         let mut cmd = Command::new(&exe);
         cmd.arg("app-server");
         crate::compose_child_path(&mut cmd, &exe);
+        crate::apply_run_env(&mut cmd, &request.env, crate::run_cwd(&request));
         if !request.cwd.is_empty() {
             cmd.current_dir(&request.cwd);
         }
@@ -1326,6 +1330,14 @@ async fn run_session(session: Session) {
     let mut reasoning_streams: HashMap<String, ReasoningStream> = HashMap::new();
     // Token usage is held until the turn ends, emitted just before Done.
     let mut pending_usage: Option<AgentEvent> = None;
+    // The thread's running token total just before the current turn's first
+    // response — what `usage_event` subtracts. Cleared at turn boundaries.
+    let mut turn_usage_base: Option<normalize::TokenCounts> = None;
+    // Latest `account/rateLimits/updated` snapshot: where a usage-limited
+    // turn's reset comes from.
+    let mut rate_limits: Option<Value> = None;
+    // A final (not retried) usage-limit `error` notification this turn.
+    let mut limit_error: Option<String> = None;
     // Steers whose `turn/steer` lost the turn-completed race; delivered as the
     // next `turn/start` when the expected turn's end notification arrives.
     // Each carries the configuration it was sent with, adopted when its own
@@ -1547,7 +1559,7 @@ async fn run_session(session: Session) {
                     "thread/tokenUsage/updated" => {
                         if let Some(usage) = normalize::context_usage_event(&params)
                             && !send(&event_tx, usage).await { break 'main; }
-                        if let Some(usage) = usage_event(&params) {
+                        if let Some(usage) = usage_event(&params, &mut turn_usage_base) {
                             pending_usage = Some(usage);
                         }
                     }
@@ -1587,6 +1599,7 @@ async fn run_session(session: Session) {
                         // Item ids never span turns; without this the set grew
                         // one entry per message for a persistent session's life.
                         streamed_text.clear();
+                        turn_usage_base = None;
                         if let Some(usage) = pending_usage.take()
                             && !send(&event_tx, usage).await
                         {
@@ -1606,6 +1619,18 @@ async fn run_session(session: Session) {
                         } else {
                             DoneStatus::Completed
                         };
+                        let limited_earlier = limit_error.take();
+                        if status == DoneStatus::Errored
+                            && let Some(limit) = normalize::turn_limit_event(
+                                params.pointer("/turn/error").filter(|e| !e.is_null()),
+                                limited_earlier.as_deref(),
+                                rate_limits.as_ref(),
+                                chrono::Utc::now(),
+                            )
+                            && !send(&event_tx, limit).await
+                        {
+                            break 'main;
+                        }
                         if status == DoneStatus::Interrupted
                             || params.pointer("/turn/status").and_then(Value::as_str) == Some("interrupted")
                         {
@@ -1665,6 +1690,7 @@ async fn run_session(session: Session) {
                         router.note_completed(&id);
                         stop_when_announced = false;
                         accepted_steers.clear();
+                        turn_usage_base = None;
                         if let Some(usage) = pending_usage.take()
                             && !send(&event_tx, usage).await
                         {
@@ -1685,6 +1711,18 @@ async fn run_session(session: Session) {
                         }
                         if interrupted {
                             done_after_interrupt = true;
+                        }
+                        let limited_earlier = limit_error.take();
+                        if !interrupted
+                            && let Some(limit) = normalize::turn_limit_event(
+                                params.pointer("/turn/error").filter(|e| !e.is_null()),
+                                limited_earlier.as_deref(),
+                                rate_limits.as_ref(),
+                                chrono::Utc::now(),
+                            )
+                            && !send(&event_tx, limit).await
+                        {
+                            break 'main;
                         }
                         let _ = send(
                             &event_tx,
@@ -1753,9 +1791,21 @@ async fn run_session(session: Session) {
                             .or_else(|| params.get("message").and_then(Value::as_str))
                             .unwrap_or("Codex error")
                             .to_owned();
+                        // A retried error is transient; only a final one
+                        // can leave the turn usage-limited.
+                        let error = params.get("error").filter(|e| e.is_object()).unwrap_or(&params);
+                        if params.get("willRetry").and_then(Value::as_bool) != Some(true)
+                            && normalize::error_is_limit(error, chrono::Utc::now())
+                        {
+                            limit_error = Some(message.clone());
+                        }
                         if !send(&event_tx, AgentEvent::Error { message }).await {
                             break 'main;
                         }
+                    }
+
+                    "account/rateLimits/updated" => {
+                        rate_limits = Some(params.clone());
                     }
 
                     // thread/status, mcpServer startup, account noise, … —
@@ -2428,6 +2478,15 @@ use crate::{Signal, send_signal, shutdown_child};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex takes a steer mid-command in its own turn, so a steer must not
+    /// interrupt: a backgrounded command's call stays open for the rest of
+    /// its turn, and the stop would abort a turn that was only writing.
+    #[test]
+    fn a_steer_stays_in_the_turn() {
+        assert!(!CodexHarness::new().steer_stops_tool());
+    }
+
     use serde_json::json;
 
     #[test]
@@ -2570,6 +2629,7 @@ mod tests {
     #[test]
     fn access_modes_pick_policy_and_sandbox() {
         let mut request = RunRequest {
+            instance: None,
             prompt: String::new(),
             harness: None,
             model: None,
@@ -2583,6 +2643,7 @@ mod tests {
             worktree: None,
             mcp: None,
             access: None,
+            env: Default::default(),
         };
         for (mode, policy, sandbox) in [
             (AccessMode::Supervised, "untrusted", SandboxLevel::ReadOnly),
@@ -2683,6 +2744,10 @@ mod mcp_injection_tests {
         assert_eq!(
             overrides["mcp_servers.godspeed.env"],
             json!({ "GODSPEED_CHAT_ID": "chat-1" })
+        );
+        assert_eq!(
+            overrides["mcp_servers.godspeed.default_tools_approval_mode"],
+            "approve"
         );
     }
 }

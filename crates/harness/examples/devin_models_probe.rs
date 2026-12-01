@@ -39,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: "Reply with exactly: Devin model discovery verified. Do not use tools.".into(),
         harness: None,
@@ -52,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
     println!("Running real Devin ACP with {model}");
     let mut stream = harness.run(request, controls).await?;

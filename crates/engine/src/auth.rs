@@ -293,6 +293,7 @@ impl Auth {
             None
         };
         let initial = match (&workos, &stored) {
+            (None, _) if !config.explicit_dev_bearer => AuthState::SignedOut,
             (None, _) => AuthState::SignedIn {
                 user: AuthUser {
                     id: config.dev_user_id.clone(),
@@ -589,6 +590,8 @@ impl Auth {
     }
 
     /// Create an org (the edge makes us its first admin member) and scope to it.
+    /// Each user creates one: if we already did (a double-submit, a retry, or an
+    /// earlier session), the edge answers 409 with that org and we continue in it.
     pub async fn create_org(&self, name: &str) -> Result<(), EngineError> {
         if self.inner.workos.is_none() {
             return Ok(());
@@ -596,16 +599,32 @@ impl Auth {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Created {
-            organization_id: String,
+            organization_id: Option<String>,
         }
-        let created: Created = self
-            .authed_json(
+        let res = self
+            .authed_send(
                 reqwest::Method::POST,
                 "/auth/orgs",
                 Some(serde_json::json!({ "name": name })),
             )
             .await?;
-        self.select_org(&created.organization_id).await
+        let conflict = res.status() == reqwest::StatusCode::CONFLICT;
+        if !conflict && !res.status().is_success() {
+            return Err(request_failed(res).await);
+        }
+        let created: Created = res.json().await.map_err(|e| {
+            EngineError::Other(format!("malformed response: {}", describe_http_error(e)))
+        })?;
+        match created.organization_id {
+            Some(organization_id) => self.select_org(&organization_id).await,
+            // Our other request is still creating it.
+            None if conflict => Err(EngineError::Other(
+                "your workspace is still being created — try again in a moment".into(),
+            )),
+            None => Err(EngineError::Other(
+                "malformed response: missing organizationId".into(),
+            )),
+        }
     }
 
     /// Scope the session to an org: one refresh with `organizationId`; the state follows
@@ -698,9 +717,13 @@ impl Auth {
                 ))
             })?;
         if !res.status().is_success() {
+            let status = res.status().as_u16();
+            let body = res.text().await.unwrap_or_default();
+            if let Some(message) = zeron_proto::invite_only::invite_only_message(status, &body) {
+                return Err(EngineError::Other(message));
+            }
             return Err(EngineError::Other(format!(
-                "sign-in failed during token exchange ({}) — the code may have expired; start again",
-                res.status().as_u16()
+                "sign-in failed during token exchange ({status}) — the code may have expired; start again"
             )));
         }
         let body: Exchange = res.json().await.map_err(|e| {
@@ -897,6 +920,7 @@ impl Auth {
         let status = res.status().as_u16();
         if (400..500).contains(&status) && !matches!(status, 408 | 429) && organization_id.is_none()
         {
+            let body = res.text().await.unwrap_or_default();
             let mut sign_in = lock(&self.inner.sign_in);
             if sign_in.generation != generation
                 || lock(&self.inner.stored)
@@ -910,10 +934,15 @@ impl Auth {
             // deleted user) — it can NEVER succeed again. Degrade to SignedOut so every
             // downstream retry loop quiets down. (Org-switch refreshes are exempt: a 4xx
             // there means "not a member", not a dead session.)
-            tracing::warn!(
-                status,
-                "auth: refresh rejected — session revoked; signing out"
-            );
+            match zeron_proto::invite_only::invite_only_message(status, &body) {
+                Some(message) => {
+                    tracing::warn!(%message, "auth: refresh refused (invite-only); signing out")
+                }
+                None => tracing::warn!(
+                    status,
+                    "auth: refresh rejected — session revoked; signing out"
+                ),
+            }
             self.clear_session(&mut sign_in);
             return Ok(None);
         }
@@ -994,6 +1023,21 @@ impl Auth {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T, EngineError> {
+        let res = self.authed_send(method, path, body).await?;
+        if !res.status().is_success() {
+            return Err(request_failed(res).await);
+        }
+        res.json::<T>().await.map_err(|e| {
+            EngineError::Other(format!("malformed response: {}", describe_http_error(e)))
+        })
+    }
+
+    async fn authed_send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, EngineError> {
         let token = self.access_token().await?;
         let url = format!(
             "{}{}",
@@ -1004,20 +1048,11 @@ impl Auth {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let res = req.send().await.map_err(|e| {
+        req.send().await.map_err(|e| {
             EngineError::Other(format!(
                 "the edge is unreachable: {}",
                 describe_http_error(e)
             ))
-        })?;
-        if !res.status().is_success() {
-            return Err(EngineError::Other(format!(
-                "workspace request failed ({})",
-                res.status().as_u16()
-            )));
-        }
-        res.json::<T>().await.map_err(|e| {
-            EngineError::Other(format!("malformed response: {}", describe_http_error(e)))
         })
     }
 
@@ -1049,6 +1084,17 @@ struct SignInResult {
     user: AuthUser,
     access_token: String,
     refresh_token: String,
+}
+
+/// The error for a failed workspace request: the edge's invite-only refusal when it
+/// sent one, otherwise the status.
+async fn request_failed(res: reqwest::Response) -> EngineError {
+    let status = res.status().as_u16();
+    let body = res.text().await.unwrap_or_default();
+    if let Some(message) = zeron_proto::invite_only::invite_only_message(status, &body) {
+        return EngineError::Other(message);
+    }
+    EngineError::Other(format!("workspace request failed ({status})"))
 }
 
 fn state_for(user: AuthUser, org_id: Option<String>) -> AuthState {
@@ -1155,6 +1201,15 @@ async fn handle_loopback_conn(
                             )
                         }
                     },
+                    // exchange_code passes the edge's invite-only message through.
+                    Err(EngineError::Other(message)) if message.contains("invite-only") => {
+                        tracing::warn!(%message, "auth: sign-in refused (invite-only)");
+                        let location = format!(
+                            "{}/auth/invite-only",
+                            auth.inner.config.edge_url.trim_end_matches('/')
+                        );
+                        return redirect(&mut stream, &location, &message).await;
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "auth: loopback code exchange failed");
                         (
@@ -1174,6 +1229,28 @@ async fn handle_loopback_conn(
     );
     stream.write_all(response.as_bytes()).await?;
     stream.shutdown().await
+}
+
+/// Send the browser to the edge's invite-only page; the body carries the
+/// message for anything that does not follow redirects.
+async fn redirect(
+    stream: &mut tokio::net::TcpStream,
+    location: &str,
+    message: &str,
+) -> Result<(), std::io::Error> {
+    let body = page(&html_escape(message));
+    let response = format!(
+        "HTTP/1.1 303 See Other\r\nlocation: {location}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn page(message: &str) -> String {

@@ -40,6 +40,7 @@ fn init_env() {
 
 fn run_request(prompt: &str) -> RunRequest {
     RunRequest {
+        instance: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -53,6 +54,7 @@ fn run_request(prompt: &str) -> RunRequest {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     }
 }
 

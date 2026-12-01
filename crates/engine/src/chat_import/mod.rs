@@ -611,6 +611,10 @@ impl ChatImporter {
         if let Err(err) = self.run_inner(request, &mut emit, &mut summary) {
             summary.errors.push(err.to_string());
         }
+        // New chats were saved straight to the store, past any doc handle.
+        if let Some(index) = self.inner.doc_host.message_index() {
+            index.request_reconcile();
+        }
         emit(ChatImportProgress::Summary {
             summary: summary.clone(),
         });
@@ -898,6 +902,7 @@ impl ChatImporter {
             // A chat whose source harness this app lacks keeps no config and
             // no resume id: it runs on the default harness, freshly.
             config: chat.harness.map(|harness| ChatConfig {
+                instance: None,
                 harness,
                 model: chat.model.clone(),
                 reasoning: chat.reasoning,
@@ -915,6 +920,8 @@ impl ChatImporter {
             last_seen_at: Some(updated_at),
             room_gen: Some(CHAT2_DOC_EPOCH),
             parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
         }
     }
 }

@@ -15,6 +15,108 @@ pub struct MockHarness {
     pub script: Vec<AgentEvent>,
 }
 
+/// The subagent count a `/fanout [N]` prompt asks for (40 when bare).
+fn fanout_count(prompt: &str) -> Option<usize> {
+    let rest = prompt.trim().strip_prefix("/fanout")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let count = rest.trim().parse().unwrap_or(40);
+    Some(count.clamp(1, 200))
+}
+
+fn fanout_id(i: usize) -> String {
+    format!("mock-fanout-{i}")
+}
+
+fn fanout_tag(i: usize, event: AgentEvent) -> AgentEvent {
+    AgentEvent::Subagent {
+        parent_tool_use_id: fanout_id(i),
+        event: Box::new(event),
+    }
+}
+
+/// The `/fanout` opening: a line of text, then `count` spawn chips in the
+/// claude driver's shape, each seeded with its task like a Task prompt.
+fn fanout_spawns(count: usize) -> Vec<AgentEvent> {
+    const VERBS: [&str; 5] = ["Audit", "Map", "Profile", "Verify", "Trace"];
+    const AREAS: [&str; 8] = [
+        "the fold path",
+        "the commit cadence",
+        "the sync client",
+        "the registry doc",
+        "the composer dock",
+        "the sidebar sort",
+        "the diff reconciler",
+        "the relay transport",
+    ];
+    let mut events = vec![AgentEvent::TextDelta {
+        text: format!("\n### Fan-out\n\nSending {count} scouts across the workspace.\n\n"),
+    }];
+    for i in 0..count {
+        let description = format!(
+            "{} {}",
+            VERBS[i % VERBS.len()],
+            AREAS[(i / VERBS.len()) % AREAS.len()]
+        );
+        let prompt = format!("{description} and report anything that breaks its invariants.");
+        events.push(AgentEvent::ToolCall {
+            id: fanout_id(i),
+            call: zeron_proto::ToolCall::Unknown {
+                name: format!("Agent: {description}"),
+                input: Some(serde_json::json!({
+                    "description": description,
+                    "prompt": prompt,
+                })),
+            },
+        });
+        events.push(fanout_tag(i, AgentEvent::UserMessage { text: prompt }));
+        events.push(fanout_tag(
+            i,
+            AgentEvent::TextDelta {
+                text: "Reading the code paths involved.\n\n".into(),
+            },
+        ));
+    }
+    events
+}
+
+/// The `i`th scout's report and settle; every seventh fails.
+fn fanout_settle(i: usize) -> Vec<AgentEvent> {
+    let failed = i % 7 == 6;
+    vec![
+        fanout_tag(
+            i,
+            AgentEvent::TextDelta {
+                text: if failed {
+                    "Could not reproduce the setup; giving up.".into()
+                } else {
+                    "Invariants hold; nothing to report.".into()
+                },
+            },
+        ),
+        AgentEvent::ToolResult {
+            id: fanout_id(i),
+            is_error: failed,
+            output: None,
+            diff: None,
+        },
+        fanout_tag(
+            i,
+            AgentEvent::Done {
+                status: if failed {
+                    DoneStatus::Errored
+                } else {
+                    DoneStatus::Completed
+                },
+                result: None,
+                error: None,
+                session_id: None,
+            },
+        ),
+    ]
+}
+
 /// The scripted question set for the `GODSPEED_MOCK_QUESTION` variant (exercises
 /// the QuestionPanel end-to-end: single-select page, multi-select page).
 fn question_script() -> Vec<UserInputQuestion> {
@@ -64,6 +166,19 @@ impl Harness for MockHarness {
     fn steering_mode(&self) -> SteeringMode {
         SteeringMode::StepBoundary
     }
+    /// Only the long-tool runtime (`GODSPEED_MOCK_LONG_TOOL`) stops a turn in
+    /// place, as Claude's and Codex's do.
+    fn stops_turn_in_place(&self) -> bool {
+        long_tool_mode()
+    }
+    /// (`GODSPEED_MOCK_STEER_WAITS=1`: a steer waits for the command instead,
+    /// as every steer did before, for timing one against the other.)
+    fn steer_stops_tool(&self) -> bool {
+        long_tool_mode()
+            && !std::env::var("GODSPEED_MOCK_STEER_WAITS")
+                .ok()
+                .is_some_and(|v| !v.is_empty() && v != "0")
+    }
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         &[ReasoningLevel::Medium]
     }
@@ -102,7 +217,7 @@ impl Harness for MockHarness {
 
     async fn run(
         &self,
-        _request: RunRequest,
+        request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         // Optional pacing knob for demos/manual testing: `GODSPEED_MOCK_DELAY_MS`
@@ -154,6 +269,59 @@ impl Harness for MockHarness {
                             picked.join("**, **")
                         }
                     ),
+                });
+                let _ = tx.send(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                });
+            });
+            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|event| (Ok(event), rx))
+            });
+            return Ok(stream.boxed());
+        }
+
+        // Dev/testing knob: `GODSPEED_MOCK_LONG_TOOL=1` is a runtime with real
+        // processes, for timing steers against a blocking command.
+        if long_tool_mode() {
+            return Ok(long_tool_run(
+                request.prompt.clone(),
+                request.attachments.clone(),
+                controls,
+            ));
+        }
+
+        // Dev/testing knob: a `/fanout N` prompt spawns N subagents at once,
+        // then settles them one by one, oldest first (every seventh fails) —
+        // the only data-side way to fill the session card's subagent lane,
+        // scroll it, and watch it drain into its finished fold. They settle
+        // `GODSPEED_MOCK_DELAY_MS` apart, 2.5s by default.
+        if let Some(count) = fanout_count(&request.prompt) {
+            let settle = if delay_ms == 0 {
+                std::time::Duration::from_millis(2500)
+            } else {
+                delay
+            };
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+            tokio::spawn(async move {
+                for event in fanout_spawns(count) {
+                    if tx.send(event).is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                }
+                for i in 0..count {
+                    tokio::time::sleep(settle).await;
+                    for event in fanout_settle(i) {
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(AgentEvent::TextDelta {
+                    text: format!("All {count} scouts reported back."),
                 });
                 let _ = tx.send(AgentEvent::Done {
                     status: DoneStatus::Completed,
@@ -650,5 +818,253 @@ impl Harness for MockHarness {
                 event
             })
             .boxed())
+    }
+}
+
+/// What the long-tool runtime answers a prompt: its words, and the files it
+/// came with as attachments (the images among them by name), so a test can
+/// see what reached the agent as an attachment and not only as text.
+fn heard(words: &str, attached: &[String]) -> String {
+    if attached.is_empty() {
+        return format!("Heard: {words}\n\n");
+    }
+    let names: Vec<&str> = attached
+        .iter()
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p))
+        .collect();
+    let images = attached
+        .iter()
+        .filter(|p| {
+            let p = p.to_ascii_lowercase();
+            [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                .iter()
+                .any(|e| p.ends_with(e))
+        })
+        .count();
+    format!(
+        "Heard: {words}\n\n[attachments: {} ({images} image{}): {}]\n\n",
+        attached.len(),
+        if images == 1 { "" } else { "s" },
+        names.join(", ")
+    )
+}
+
+/// `GODSPEED_MOCK_LONG_TOOL=1` (Unix: it runs `sleep`).
+fn long_tool_mode() -> bool {
+    cfg!(unix)
+        && std::env::var("GODSPEED_MOCK_LONG_TOOL")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// `GODSPEED_MOCK_LONG_TOOL`: a runtime with real processes. Its first turn
+/// starts a background `sleep 600` that outlives every turn, then runs a
+/// foreground `sleep` (`GODSPEED_MOCK_TOOL_SECS`, 120 by default) as a
+/// blocking command; so does any later prompt naming "long". A steer that
+/// arrives while the command runs waits for it to finish (a step-boundary
+/// agent's), then is answered `Heard: <prompt>`. A host stop
+/// ([`crate::TurnControl::stop_turn`]) kills the foreground command alone
+/// and ends the turn in place; a teardown takes everything. With
+/// `GODSPEED_MOCK_PID_DIR`, the processes' ids go to `<first prompt>.bg.pid`
+/// and `<first prompt>.fg.pid` there.
+fn long_tool_run(
+    first: String,
+    first_attachments: Vec<String>,
+    controls: RunControls,
+) -> BoxStream<'static, Result<AgentEvent, HarnessError>> {
+    let RunControls {
+        mut steering,
+        interrupt,
+        turn,
+        ..
+    } = controls;
+    let secs: u64 = std::env::var("GODSPEED_MOCK_TOOL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let pid_dir = std::env::var_os("GODSPEED_MOCK_PID_DIR").map(std::path::PathBuf::from);
+    // (Named for the runtime's first prompt, so runtimes don't share files.)
+    let slug: String = first
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(40)
+        .collect();
+    let note_pid = move |name: &str, pid: Option<u32>| {
+        if let (Some(dir), Some(pid)) = (&pid_dir, pid) {
+            let _ = std::fs::write(dir.join(format!("{slug}.{name}")), pid.to_string());
+        }
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tokio::spawn(async move {
+        let done = |status: DoneStatus| AgentEvent::Done {
+            status,
+            result: None,
+            error: None,
+            session_id: None,
+        };
+        let say = |text: String| AgentEvent::TextDelta { text };
+        let mut background: Option<tokio::process::Child> = None;
+        let mut calls = 0usize;
+        let mut prompt = Some((first, first_attachments));
+        let mut first_turn = true;
+        'turns: loop {
+            // Parked between turns: the next prompt comes by the mailbox.
+            let (words, attached) = match prompt.take() {
+                Some(next) => next,
+                None => {
+                    tokio::select! {
+                        _ = interrupt.cancelled() => break 'turns,
+                        message = steering.recv() => {
+                            let Some(message) = message else { break 'turns };
+                            let _ = tx.send(AgentEvent::Steered {
+                                assistant_message_id: None,
+                                next_assistant_message_id: None,
+                            });
+                            (message.prompt, message.attachments)
+                        }
+                    }
+                }
+            };
+            let long = first_turn || words.contains("long");
+            if !first_turn {
+                let _ = tx.send(say(heard(&words, &attached)));
+            }
+            if first_turn {
+                first_turn = false;
+                calls += 1;
+                let id = format!("mock-long-bg-{calls}");
+                let _ = tx.send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: "sleep 600 &".into(),
+                    },
+                });
+                background = tokio::process::Command::new("sleep")
+                    .arg("600")
+                    .spawn()
+                    .ok();
+                let pid = background.as_ref().and_then(|c| c.id());
+                note_pid("bg.pid", pid);
+                let _ = tx.send(AgentEvent::ToolResult {
+                    id,
+                    is_error: false,
+                    output: Some(format!(
+                        "Command running in background, pid {}",
+                        pid.unwrap_or(0)
+                    )),
+                    diff: None,
+                });
+                turn.set_background(1);
+            }
+            if !long {
+                let _ = tx.send(done(DoneStatus::Completed));
+                continue;
+            }
+            calls += 1;
+            let id = format!("mock-long-fg-{calls}");
+            let _ = tx.send(AgentEvent::ToolCall {
+                id: id.clone(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: format!("sleep {secs}"),
+                },
+            });
+            let Ok(mut child) = tokio::process::Command::new("sleep")
+                .arg(secs.to_string())
+                .spawn()
+            else {
+                let _ = tx.send(done(DoneStatus::Errored));
+                continue;
+            };
+            note_pid("fg.pid", child.id());
+            // Steers that come while the command runs wait for it.
+            let mut held: Vec<(String, Vec<String>)> = Vec::new();
+            let stopped = loop {
+                tokio::select! {
+                    _ = interrupt.cancelled() => {
+                        let _ = child.kill().await;
+                        break 'turns;
+                    }
+                    _ = turn.stop_requested() => {
+                        let _ = child.kill().await;
+                        break true;
+                    }
+                    _ = child.wait() => break false,
+                    message = steering.recv() => match message {
+                        Some(message) => held.push((message.prompt, message.attachments)),
+                        None => {
+                            let _ = child.kill().await;
+                            break 'turns;
+                        }
+                    },
+                }
+            };
+            let _ = tx.send(AgentEvent::ToolResult {
+                id,
+                is_error: stopped,
+                output: Some(if stopped {
+                    "Interrupted".into()
+                } else {
+                    String::new()
+                }),
+                diff: None,
+            });
+            if stopped {
+                // Steers the stopped turn held are cancelled with it, as
+                // Claude's `cancel_queued` does.
+                let _ = tx.send(done(DoneStatus::Interrupted));
+                continue;
+            }
+            for (words, attached) in held {
+                let _ = tx.send(AgentEvent::Steered {
+                    assistant_message_id: None,
+                    next_assistant_message_id: None,
+                });
+                let _ = tx.send(say(heard(&words, &attached)));
+            }
+            let _ = tx.send(say("The command finished.".into()));
+            let _ = tx.send(done(DoneStatus::Completed));
+        }
+        if let Some(mut child) = background.take() {
+            let _ = child.kill().await;
+        }
+        turn.set_background(0);
+        if interrupt.is_cancelled() {
+            let _ = tx.send(done(DoneStatus::Interrupted));
+        }
+    });
+    futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|event| (Ok(event), rx))
+    })
+    .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fanout_reads_its_count_from_the_prompt() {
+        assert_eq!(fanout_count("/fanout"), Some(40));
+        assert_eq!(fanout_count("  /fanout 12 "), Some(12));
+        assert_eq!(fanout_count("/fanout 9000"), Some(200));
+        assert_eq!(fanout_count("/fanouts"), None);
+        assert_eq!(fanout_count("Walk me through the pipeline"), None);
+    }
+
+    #[test]
+    fn fanout_spawns_every_scout_and_every_seventh_fails() {
+        let spawns = fanout_spawns(40)
+            .into_iter()
+            .filter(|event| matches!(event, AgentEvent::ToolCall { .. }))
+            .count();
+        assert_eq!(spawns, 40);
+        let failed = (0..40)
+            .filter(|&i| {
+                fanout_settle(i)
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::ToolResult { is_error: true, .. }))
+            })
+            .count();
+        assert_eq!(failed, 5);
     }
 }

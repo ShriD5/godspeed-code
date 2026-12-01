@@ -122,18 +122,143 @@ pub(crate) fn turn_error_message(params: &Value) -> Option<String> {
         })
 }
 
-/// `thread/tokenUsage/updated` → a [`AgentEvent::Usage`] snapshot of the LAST
-/// turn's tokens (held by the session loop, emitted before `Done`).
-pub(crate) fn usage_event(params: &Value) -> Option<AgentEvent> {
-    let last = field(params, &["tokenUsage", "token_usage"])?.get("last")?;
-    let count = |keys: &[&str]| {
-        field(last, keys)
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
+/// The structured class of a Codex error (`codexErrorInfo` on an `error`
+/// notification or a turn's `error`): `Some(true)` for a usage limit — or a
+/// request that gave up on HTTP 429 — `Some(false)` for any other class
+/// (a full context window among them), `None` when there is no class.
+pub(crate) fn error_class_is_limit(error: &Value) -> Option<bool> {
+    let info = field(error, &["codexErrorInfo", "codex_error_info"]).filter(|v| !v.is_null())?;
+    let (key, detail) = match info {
+        Value::String(key) => (key.clone(), None),
+        Value::Object(map) => {
+            let (key, detail) = map.iter().next()?;
+            (key.clone(), Some(detail))
+        }
+        _ => return None,
     };
+    if key.replace('_', "").eq_ignore_ascii_case("usageLimitExceeded") {
+        return Some(true);
+    }
+    let status = detail
+        .and_then(|d| field(d, &["httpStatusCode", "http_status_code"]))
+        .and_then(Value::as_u64);
+    Some(status == Some(429))
+}
+
+/// A Codex error object reports a usage limit: its structured class when it
+/// has one, else its text (never a full context window).
+pub(crate) fn error_is_limit(error: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+    error_class_is_limit(error).unwrap_or_else(|| {
+        let message = str_field(error, &["message"]);
+        crate::limits::classify(&message, now).is_some()
+    })
+}
+
+/// When a Codex limit lifts, from the latest `account/rateLimits/updated`
+/// snapshot: the exhausted window's `resetsAt` (the later one when both
+/// are spent — the turn can only run once both reopen). `None` when no
+/// window reads exhausted.
+pub(crate) fn rate_limit_reset(snapshot: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let limits = field(snapshot, &["rateLimits", "rate_limits"]).unwrap_or(snapshot);
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|key| limits.get(*key).filter(|w| !w.is_null()))
+        .filter(|window| {
+            field(window, &["usedPercent", "used_percent"])
+                .and_then(Value::as_f64)
+                .is_some_and(|used| used >= 100.0)
+        })
+        .filter_map(|window| {
+            let secs = field(window, &["resetsAt", "resets_at"]).and_then(Value::as_i64)?;
+            chrono::DateTime::from_timestamp(secs, 0)
+        })
+        .max()
+}
+
+/// The [`AgentEvent::UsageLimit`] to emit before an errored turn's `Done`:
+/// when the turn's own error is a limit, or an earlier final `error`
+/// notification was and the turn's error names no other class. The reset is
+/// the exhausted rate-limit window's, else whatever the error text says.
+pub(crate) fn turn_limit_event(
+    turn_error: Option<&Value>,
+    limited_earlier: Option<&str>,
+    rate_limits: Option<&Value>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<AgentEvent> {
+    let own = turn_error.is_some_and(|e| error_is_limit(e, now));
+    let earlier = limited_earlier.is_some()
+        && turn_error.is_none_or(|e| error_class_is_limit(e) != Some(false));
+    if !own && !earlier {
+        return None;
+    }
+    let text = turn_error
+        .map(|e| str_field(e, &["message"]))
+        .filter(|m| !m.is_empty())
+        .or_else(|| limited_earlier.map(str::to_owned))
+        .unwrap_or_default();
+    let reset = rate_limits
+        .and_then(rate_limit_reset)
+        .filter(|at| *at > now)
+        .or_else(|| crate::limits::parse_reset(&text, now));
+    Some(crate::limits::event(reset, None))
+}
+
+/// Cumulative token counts off one `tokenUsage` breakdown. OpenAI counts
+/// cached prompt tokens INSIDE `input`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TokenCounts {
+    input: u64,
+    cached: Option<u64>,
+    output: u64,
+}
+
+impl TokenCounts {
+    fn read(breakdown: &Value) -> Self {
+        let count = |keys: &[&str]| field(breakdown, keys).and_then(Value::as_u64);
+        Self {
+            input: count(&["inputTokens", "input_tokens"]).unwrap_or_default(),
+            cached: count(&["cachedInputTokens", "cached_input_tokens"]),
+            output: count(&["outputTokens", "output_tokens"]).unwrap_or_default(),
+        }
+    }
+
+    fn minus(self, base: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(base.input),
+            cached: self
+                .cached
+                .map(|c| c.saturating_sub(base.cached.unwrap_or_default())),
+            output: self.output.saturating_sub(base.output),
+        }
+    }
+}
+
+/// `thread/tokenUsage/updated` → a [`AgentEvent::Usage`] snapshot of the turn
+/// in flight (held by the session loop, emitted before `Done`).
+///
+/// `last` is only the latest model response; a turn with tool calls makes
+/// many. The thread's running `total` minus its value just before this
+/// turn's first response (`turn_base`, set from the first update as
+/// `total - last` and cleared by the loop at each turn boundary) covers them
+/// all, and survives a duplicated notification. Without `total`, `last` is
+/// the best there is.
+pub(crate) fn usage_event(params: &Value, turn_base: &mut Option<TokenCounts>) -> Option<AgentEvent> {
+    let usage = field(params, &["tokenUsage", "token_usage"])?;
+    let last = usage.get("last").map(TokenCounts::read);
+    let turn = match (usage.get("total").map(TokenCounts::read), last) {
+        (Some(total), last) => {
+            let base = *turn_base.get_or_insert_with(|| total.minus(last.unwrap_or_default()));
+            total.minus(base)
+        }
+        (None, Some(last)) => last,
+        (None, None) => return None,
+    };
+    let cached = turn.cached.map(|c| c.min(turn.input));
     Some(AgentEvent::Usage {
-        input_tokens: count(&["inputTokens", "input_tokens"]),
-        output_tokens: count(&["outputTokens", "output_tokens"]),
+        input_tokens: turn.input - cached.unwrap_or_default(),
+        output_tokens: turn.output,
+        cache_read_tokens: cached,
+        cache_write_tokens: None,
     })
 }
 
@@ -368,6 +493,17 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 status == "failed" || status == "declined",
             )
         }
+        // `view_image`: the model looked at an image on disk. It reads like
+        // any file read, so the chip opens the file and previews the image
+        // instead of the turn showing nothing (#962).
+        "imageView" | "image_view" => tool_lifecycle(
+            phase,
+            id,
+            ToolCall::ReadFile {
+                path: str_field(item, &["path"]),
+            },
+            false,
+        ),
         "mcpToolCall" | "mcp_tool_call" => match phase {
             Phase::Started => {
                 let input = item.get("arguments").filter(|v| !v.is_null()).cloned();
@@ -874,6 +1010,39 @@ mod tests {
     }
 
     #[test]
+    fn image_view_maps_to_a_file_read() {
+        let read = ToolCall::ReadFile {
+            path: "/Users/me/Documents/Codex/mockup.png".into(),
+        };
+        for kind in ["imageView", "image_view"] {
+            let item =
+                json!({"type": kind, "id": "v1", "path": "/Users/me/Documents/Codex/mockup.png"});
+            assert_eq!(
+                map_item(Phase::Started, &item),
+                vec![AgentEvent::ToolCall {
+                    id: "v1".into(),
+                    call: read.clone(),
+                }]
+            );
+            assert_eq!(
+                map_item(Phase::Completed, &item),
+                vec![
+                    AgentEvent::ToolCall {
+                        id: "v1".into(),
+                        call: read.clone(),
+                    },
+                    AgentEvent::ToolResult {
+                        id: "v1".into(),
+                        is_error: false,
+                        output: None,
+                        diff: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn plan_update_maps_to_the_live_checklist_with_in_progress() {
         let events = plan_update_events(&json!({
             "threadId": "t", "turnId": "u", "explanation": null,
@@ -910,20 +1079,75 @@ mod tests {
     #[test]
     fn usage_reads_last_snapshot_under_both_spellings() {
         assert_eq!(
-            usage_event(&json!({"tokenUsage": {"last": {"inputTokens": 42, "outputTokens": 7}}})),
+            usage_event(
+                &json!({"tokenUsage": {"last": {"inputTokens": 42, "outputTokens": 7}}}),
+                &mut None
+            ),
             Some(AgentEvent::Usage {
                 input_tokens: 42,
-                output_tokens: 7
+                output_tokens: 7,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             })
         );
         assert_eq!(
-            usage_event(&json!({"token_usage": {"last": {"input_tokens": 1, "output_tokens": 2}}})),
+            usage_event(
+                &json!({"token_usage": {"last": {"input_tokens": 1, "output_tokens": 2}}}),
+                &mut None
+            ),
             Some(AgentEvent::Usage {
                 input_tokens: 1,
-                output_tokens: 2
+                output_tokens: 2,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             })
         );
-        assert_eq!(usage_event(&json!({})), None);
+        assert_eq!(usage_event(&json!({}), &mut None), None);
+    }
+
+    #[test]
+    fn usage_sums_every_response_of_the_turn_from_the_running_total() {
+        // A resumed thread: 1000 in / 100 out before this turn. Two model
+        // responses this turn (a tool call between them), the second update
+        // delivered twice.
+        let update = |total: (u64, u64, u64), last: (u64, u64, u64)| {
+            json!({"tokenUsage": {
+                "total": {"inputTokens": total.0, "cachedInputTokens": total.1, "outputTokens": total.2},
+                "last": {"inputTokens": last.0, "cachedInputTokens": last.1, "outputTokens": last.2},
+            }})
+        };
+        let mut base = None;
+        let first = usage_event(&update((1300, 200, 140), (300, 200, 40)), &mut base);
+        assert_eq!(
+            first,
+            Some(AgentEvent::Usage {
+                input_tokens: 100,
+                output_tokens: 40,
+                cache_read_tokens: Some(200),
+                cache_write_tokens: None,
+            })
+        );
+        let second = update((1800, 600, 200), (500, 400, 60));
+        let expected = Some(AgentEvent::Usage {
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: Some(600),
+            cache_write_tokens: None,
+        });
+        assert_eq!(usage_event(&second, &mut base), expected);
+        assert_eq!(usage_event(&second, &mut base), expected);
+        // The loop clears the base at the turn boundary: the next turn
+        // starts from its own first response.
+        base = None;
+        assert_eq!(
+            usage_event(&update((1900, 600, 210), (100, 0, 10)), &mut base),
+            Some(AgentEvent::Usage {
+                input_tokens: 100,
+                output_tokens: 10,
+                cache_read_tokens: Some(0),
+                cache_write_tokens: None,
+            })
+        );
     }
 
     #[test]
@@ -1153,6 +1377,71 @@ mod generated_image_tests {
             assert!(!wire.contains("INLINE_IMAGE_SENTINEL"));
             assert!(!wire.contains("private prompt"));
         }
+    }
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_792_000_000, 0).unwrap()
+    }
+
+    /// `usageLimitExceeded` and a 429 retry exhaustion (t3code #16288) are
+    /// limits; a full context window is its own class even when its text
+    /// mentions limits; unclassed errors fall back to the text.
+    #[test]
+    fn codex_error_classes_split_limits_from_context_and_other_failures() {
+        for error in [
+            json!({"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}),
+            json!({"message": "exceeded retry limit", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}}}),
+            json!({"message": "stream error", "codex_error_info": {"http_connection_failed": {"http_status_code": 429}}}),
+            json!({"message": "You've hit your usage limit. Try again in 3 hours 2 minutes."}),
+        ] {
+            assert!(error_is_limit(&error, now()), "{error}");
+        }
+        for error in [
+            json!({"message": "Codex ran out of room in the model's context window.", "codexErrorInfo": "contextWindowExceeded"}),
+            json!({"message": "rate limit of the context window", "codexErrorInfo": "contextWindowExceeded"}),
+            json!({"message": "stream error", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}}),
+            json!({"message": "Your input exceeds the context window of this model."}),
+            json!({"message": "boom"}),
+        ] {
+            assert!(!error_is_limit(&error, now()), "{error}");
+        }
+    }
+
+    /// The reset comes from the exhausted rate-limit window (t3code #14169:
+    /// the countdown the usage page already shows), else the error text,
+    /// else nothing — and a context-window failure never yields one.
+    #[test]
+    fn turn_limit_events_take_the_exhausted_windows_reset() {
+        let reset = now() + chrono::TimeDelta::hours(4);
+        let snapshot = json!({"rateLimits": {
+            "primary": {"usedPercent": 100.0, "windowDurationMins": 300, "resetsAt": reset.timestamp()},
+            "secondary": {"usedPercent": 41.0, "windowDurationMins": 10080, "resetsAt": reset.timestamp() + 86_400},
+        }});
+        let error = json!({"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"});
+        assert_eq!(
+            turn_limit_event(Some(&error), None, Some(&snapshot), now()),
+            Some(AgentEvent::UsageLimit { reset_at: Some(reset), window: None })
+        );
+        // No exhausted window: the text's wait.
+        let calm = json!({"rateLimits": {"primary": {"usedPercent": 12.0, "resetsAt": reset.timestamp()}}});
+        let error = json!({"message": "You've hit your usage limit. Try again in 2 hours.", "codexErrorInfo": "usageLimitExceeded"});
+        assert_eq!(
+            turn_limit_event(Some(&error), None, Some(&calm), now()),
+            Some(AgentEvent::UsageLimit { reset_at: Some(now() + chrono::TimeDelta::hours(2)), window: None })
+        );
+        // Nothing names a reset.
+        let bare = json!({"message": "usage limit", "codexErrorInfo": "usageLimitExceeded"});
+        assert_eq!(
+            turn_limit_event(Some(&bare), None, None, now()),
+            Some(AgentEvent::UsageLimit { reset_at: None, window: None })
+        );
+        // An earlier final error notification carries the turn.
+        assert!(turn_limit_event(None, Some("429 Too Many Requests"), None, now()).is_some());
+        // Context full stays distinct, even after a limit notification.
+        let full = json!({"message": "context", "codexErrorInfo": "contextWindowExceeded"});
+        assert_eq!(turn_limit_event(Some(&full), None, Some(&snapshot), now()), None);
+        assert_eq!(turn_limit_event(Some(&full), Some("rate limit"), None, now()), None);
+        assert_eq!(turn_limit_event(Some(&json!({"message": "boom"})), None, None, now()), None);
     }
 
     #[test]

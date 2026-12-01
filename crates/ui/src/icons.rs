@@ -57,12 +57,16 @@ icon_assets![
     // filled twin marks fast mode on.
     (FAST_TIER, "fast-tier"),
     (FAST_TIER_BOLD, "fast-tier-bold"),
+    (SPEEDOMETER, "speedometer"),
     // Solar Icons (Linear), CC BY 4.0 — 480 Design.
     (MONITOR, "monitor"),
     (SUN, "sun"),
     (MOON, "moon"),
     // Browser globe, drawn in the same linear weight as the toolbar family.
     (GLOBE, "globe"),
+    (CURSOR_SQUARE, "cursor-square"),
+    // The pointer alone: an annotation chip's glyph inside its well.
+    (CURSOR, "cursor"),
     (LAPTOP, "laptop"),
     (PEN_NEW_SQUARE, "pen-new-square"),
     (SORT, "sort"),
@@ -181,6 +185,7 @@ icon_assets![
     // Hand-drawn bell + speaker in the Solar Linear style (like the terminal/
     // plus/return ports) — the embedded set has neither.
     (BELL, "bell"),
+    (INBOX, "inbox"),
     (VOLUME_LOUD, "volume-loud"),
     // Hand-drawn microphone pair in the Solar Linear style — voice controls.
     (MICROPHONE, "microphone"),
@@ -225,6 +230,7 @@ icon_assets![
     (DEVIN_MARK, "devin-mark"),
     (GROK_MARK, "grok-mark"),
     (HERMES_MARK, "hermes-mark"),
+    (FX_MARK, "fx-mark"),
     (PI_MARK, "pi-mark"),
     (OPENCODE_MARK, "opencode-mark"),
     (ANTIGRAVITY_MARK, "antigravity-mark"),
@@ -372,6 +378,7 @@ mod tests {
             GIT_BRANCH,
             CLOSE_CIRCLE,
             FOLDER_TREE,
+            SPEEDOMETER,
         ] {
             let bytes = Assets.load(path).unwrap().unwrap();
             let image = renderer.render_single_frame(&bytes, 1.0).unwrap();

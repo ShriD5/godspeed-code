@@ -84,6 +84,7 @@ async fn real_pi_mock_lifecycle() {
             turn: Default::default(),
         };
         let request = RunRequest {
+            instance: None,
             prompt: prompt.into(),
             harness: None,
             model: Some("godspeed-probe/mock".into()),
@@ -97,6 +98,7 @@ async fn real_pi_mock_lifecycle() {
             worktree: None,
             mcp: None,
             access: None,
+            env: Default::default(),
         };
         let previous_session = session.clone();
         let mut stream = harness.run(request, controls).await.unwrap();
@@ -186,6 +188,7 @@ async fn real_pi_mock_lifecycle() {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         prompt: "after loss".into(),
         harness: None,
         model: Some("godspeed-probe/mock".into()),
@@ -199,6 +202,7 @@ async fn real_pi_mock_lifecycle() {
         worktree: None,
         mcp: None,
         access: None,
+        env: Default::default(),
     };
     let events: Vec<_> = tokio::time::timeout(
         Duration::from_secs(20),
@@ -260,6 +264,7 @@ async fn real_pi_steering_bursts_share_the_next_model_call() {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         prompt: "burst hold".into(),
         harness: None,
         model: Some("godspeed-probe/mock".into()),
@@ -273,6 +278,7 @@ async fn real_pi_steering_bursts_share_the_next_model_call() {
         worktree: None,
         mcp: None,
         access: None,
+        env: Default::default(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let calls = cwd.join("probe-model-calls.jsonl");

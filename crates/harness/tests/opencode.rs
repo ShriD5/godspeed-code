@@ -261,6 +261,7 @@ impl FakeOpencode {
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        instance: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -274,6 +275,7 @@ fn request(prompt: &str) -> RunRequest {
         resume: None,
         worktree: None,
         access: None,
+        env: Default::default(),
     }
 }
 

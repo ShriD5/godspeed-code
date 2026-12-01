@@ -38,6 +38,20 @@ const FOOTER_CHIP_RADIUS: f32 = 6.0;
 
 /// Both sides of the composer handoff share one leading-aligned workspace
 /// cluster. Available width belongs after the pair, never between its labels.
+/// A ref row's right-aligned tag: `current` beats the worktree state, which
+/// carries the worktree's ports.
+fn ref_tag(row: &RepoRef) -> Option<String> {
+    if row.current {
+        return Some("current".into());
+    }
+    row.worktree_path.as_ref()?;
+    let state = if row.worktree_sleeping { "sleeping" } else { "worktree" };
+    Some(match &row.worktree_ports {
+        Some(ports) => format!("{state} {}", ports.label()),
+        None => state.into(),
+    })
+}
+
 fn workspace_footer_row() -> gpui::Div {
     div()
         .w_full()
@@ -96,6 +110,8 @@ pub fn bump_harness_catalog(cx: &mut App) {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DraftConfig {
     pub harness: Option<HarnessId>,
+    /// The provider instance picked for `harness`; `None` is its default.
+    pub instance: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
     /// The picked ref (base branch in NewWorktree mode; a worktree's branch
@@ -141,6 +157,8 @@ pub enum CheckoutPlan {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedRunConfig {
     pub harness: Option<HarnessId>,
+    /// The provider instance; `None` is the provider's default instance.
+    pub instance: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
     pub model_options: serde_json::Map<String, serde_json::Value>,
@@ -152,6 +170,7 @@ impl ResolvedRunConfig {
     /// The `ChatConfig` recorded on `Mutate createChat` (needs a known harness).
     pub fn chat_config(&self) -> Option<ChatConfig> {
         Some(ChatConfig {
+            instance: self.instance.clone(),
             harness: self.harness?,
             model: self.model.clone(),
             reasoning: self.reasoning,
@@ -189,19 +208,16 @@ fn selected_catalog_model<'a>(models: &'a [Model], selected: Option<&str>) -> Op
     }
 }
 
-/// A model's default reasoning: X-High when the ladder offers it (godspeed
-/// `DEFAULT_REASONING = "xhigh"`), else High, else the ladder's first entry.
-/// `None` only for ladder-less models (e.g. Haiku's thinking toggle instead).
-pub fn default_reasoning(ladder: &[ReasoningLevel]) -> Option<ReasoningLevel> {
-    // The recommended default is High (user-corrected — not X-High globally);
-    // fall to Medium then the ladder's first entry for shorter ladders.
-    if ladder.contains(&ReasoningLevel::High) {
-        return Some(ReasoningLevel::High);
-    }
-    if ladder.contains(&ReasoningLevel::Medium) {
-        return Some(ReasoningLevel::Medium);
-    }
-    ladder.first().copied()
+/// A model's default reasoning: High (user-corrected, not X-High globally),
+/// except the Claude models whose own default is Medium (Opus 5.5, Fable 5,
+/// Haiku 5.5, as in Claude Code and T3 Code); see
+/// [`zeron_proto::default_reasoning_for`]. `None` only for ladder-less models
+/// (e.g. Haiku 4.5's thinking toggle instead).
+pub fn default_reasoning(
+    model: Option<&str>,
+    ladder: &[ReasoningLevel],
+) -> Option<ReasoningLevel> {
+    zeron_proto::default_reasoning_for(model, ladder)
 }
 
 /// Clamp a picked/remembered level to what the model actually offers: keep it
@@ -209,11 +225,12 @@ pub fn default_reasoning(ladder: &[ReasoningLevel]) -> Option<ReasoningLevel> {
 /// or foreign level — godspeed use-run-config.ts's derived-model discipline).
 pub fn clamp_reasoning(
     level: Option<ReasoningLevel>,
+    model: Option<&str>,
     ladder: &[ReasoningLevel],
 ) -> Option<ReasoningLevel> {
     match level {
         Some(level) if ladder.contains(&level) => Some(level),
-        _ => default_reasoning(ladder),
+        _ => default_reasoning(model, ladder),
     }
 }
 
@@ -336,7 +353,8 @@ fn windows_browser_path(path: &str) -> Option<WindowsBrowserPath<'_>> {
     })
 }
 
-fn is_windows_path(path: &str) -> bool {
+/// Drive- or UNC-rooted: separators are backslashes.
+pub fn is_windows_path(path: &str) -> bool {
     windows_browser_path(path).is_some()
 }
 
@@ -542,6 +560,136 @@ pub fn typed_path_target(query: &str, home: Option<&str>) -> Option<String> {
     None
 }
 
+/// A path as typed or pasted into the new-project path field: surrounding
+/// whitespace and one pair of matching quotes dropped, and shell escapes
+/// (`My\ Folder`, from a folder dragged into a terminal) undone — except on
+/// a `windows` device, whose backslashes are separators.
+pub fn clean_typed_path(text: &str, windows: bool) -> String {
+    let text = text.trim();
+    let text = ['"', '\'']
+        .iter()
+        .find_map(|quote| text.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(text);
+    unescape_typed_path(text, windows)
+}
+
+/// Shell escapes undone (`My\ Folder` → `My Folder`, `\\` → `\`), except
+/// on a `windows` device, whose backslashes are separators.
+pub fn unescape_typed_path(text: &str, windows: bool) -> String {
+    if windows || is_windows_path(text) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push(chars.next().unwrap_or('\\')),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A path or folder name as the path field writes it: on POSIX a literal
+/// `\` is doubled, so [`unescape_typed_path`] gives it back.
+pub fn escape_typed_path(text: &str, windows: bool) -> String {
+    if windows || is_windows_path(text) {
+        text.to_owned()
+    } else {
+        text.replace('\\', r"\\")
+    }
+}
+
+/// `~` or `~/…`: the device's home, or a path under it.
+pub fn is_home_relative(text: &str) -> bool {
+    text == "~" || text.starts_with("~/") || text.starts_with(r"~\")
+}
+
+/// Lexically resolve `.`, `..` and repeated separators in an absolute
+/// browser path. The device lists whatever spelling it is sent, so a typed
+/// `~/code/../notes` would otherwise open (and add) a project with `..` in
+/// its path. `..` stops at the root; extended (`\\?\`) paths are verbatim by
+/// definition and stay as they are.
+pub fn normalize_browser_path(path: &str) -> String {
+    fn segments<'a>(rest: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut kept = Vec::new();
+        for segment in rest {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    kept.pop();
+                }
+                segment => kept.push(segment),
+            }
+        }
+        kept
+    }
+    if let Some(windows) = windows_browser_path(path) {
+        if windows.extended {
+            return path.to_owned();
+        }
+        let rest = segments(windows.rest.split(|ch| windows.is_separator(ch)));
+        return format!("{}{}", windows.root_path(), rest.join("\\"));
+    }
+    format!("/{}", segments(path.split('/')).join("/"))
+}
+
+/// Where a path typed in the new-project path field points, absolute and
+/// normalized: `~` and `~/x` under the device's `home`, absolute and
+/// drive-rooted paths as typed, anything else relative to `base` (the open
+/// folder) — `../site`, `src`. On a `windows` device (or one whose paths
+/// say so) `/` is `\`, `\code` is on the open folder's drive and `D:code`
+/// at that drive's root. `None` when that takes a `home` or `base` not
+/// known yet.
+pub fn resolve_typed_path(
+    text: &str,
+    base: Option<&str>,
+    home: Option<&str>,
+    windows: bool,
+) -> Option<String> {
+    let windows = windows || base.or(home).is_some_and(is_windows_path);
+    let mut text = clean_typed_path(text, windows);
+    if windows {
+        // `//nas/share` is a share, `/code` a drive's root.
+        text = text.replace('/', r"\");
+    }
+    if text.is_empty() {
+        return None;
+    }
+    let drive_relative = |text: &str| {
+        let bytes = text.as_bytes();
+        bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let target = match typed_path_target(&text, home) {
+        Some(target) => target,
+        None if is_home_relative(&text) => return None,
+        None if windows && text.starts_with('\\') => {
+            let root = windows_browser_path(base?)?.root_path();
+            child_path(&root, text.trim_start_matches('\\'))
+        }
+        None if windows && drive_relative(&text) => format!(r"{}\{}", &text[..2], &text[2..]),
+        None => child_path(base?, &text),
+    };
+    Some(normalize_browser_path(&target))
+}
+
+/// A typed path split at its last separator: the folder part as typed
+/// (separator included, empty for a bare name) and the name being typed
+/// after it. `\` separates only on a `windows` device or in a
+/// Windows-shaped path.
+pub fn split_typed_leaf(text: &str, windows: bool) -> (&str, &str) {
+    let windows = windows || is_windows_path(text);
+    let at = if windows {
+        text.rfind(['/', '\\'])
+    } else {
+        text.rfind('/')
+    };
+    match at {
+        Some(at) => (&text[..=at], &text[at + 1..]),
+        None => ("", text),
+    }
+}
+
 /// Breadcrumb segments for a path: `(label, full path)`, root first.
 pub fn breadcrumbs(path: &str) -> Vec<(String, String)> {
     if let Some(windows) = windows_browser_path(path) {
@@ -600,6 +748,8 @@ struct DeviceRow {
     space: Option<Space>,
     /// The checkout's path, when the device holds several of the project.
     detail: Option<String>,
+    /// "Add to <device>…": the device has no checkout of the picked project.
+    add: Option<crate::add_to_device::AddTarget>,
 }
 
 /// What names the selected model, shared by the composer chip and the
@@ -635,6 +785,7 @@ struct ModelRowsKey {
     query: String,
     rail: ModelRail,
     effective: Option<HarnessId>,
+    instance: Option<String>,
     locked: bool,
     catalog_rev: u64,
     selected: Option<String>,
@@ -646,6 +797,8 @@ struct ModelRowsKey {
 #[derive(Debug, Clone)]
 struct ModelRowData {
     harness: HarnessId,
+    /// The provider instance this row runs on; `None` is the default one.
+    instance: Option<String>,
     harness_name: SharedString,
     model: Model,
     selected_only: bool,
@@ -656,14 +809,14 @@ struct ModelRowData {
 
 /// Flag rows whose label another listed row of the same harness shares.
 fn mark_ambiguous(rows: &mut [ModelRowData]) {
-    let mut labels: HashMap<(HarnessId, String), usize> = HashMap::new();
+    let mut labels: HashMap<(HarnessId, Option<String>, String), usize> = HashMap::new();
     for row in rows.iter() {
         *labels
-            .entry((row.harness, row.model.label.clone()))
+            .entry((row.harness, row.instance.clone(), row.model.label.clone()))
             .or_default() += 1;
     }
     for row in rows.iter_mut() {
-        row.ambiguous = labels[&(row.harness, row.model.label.clone())] > 1;
+        row.ambiguous = labels[&(row.harness, row.instance.clone(), row.model.label.clone())] > 1;
     }
 }
 
@@ -690,6 +843,22 @@ pub enum PickerKind {
     /// edits / auto / full access), modes the harness can't honor greyed.
     Access,
 }
+
+/// Hold gesture for the new-session project-picker shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpaceShortcutHold {
+    /// Key down, waiting for the hold threshold.
+    Pending,
+    /// Threshold passed: recents badges shown while the shortcut key is held.
+    Active,
+}
+
+/// How long the project-picker shortcut must be held to show recents.
+const SPACE_HOLD_THRESHOLD: Duration = Duration::from_millis(400);
+/// Recents shown/badged in the hold view.
+const SPACE_HOLD_RECENTS: usize = 4;
+/// Recents reachable by number keys whenever the picker is open.
+const SPACE_JUMP_RECENTS: usize = 5;
 
 pub(crate) struct ReturnComposerFocus;
 
@@ -788,6 +957,9 @@ pub struct Pickers {
     /// Space the branch draft/cache belong to (see the state observer).
     space_owner: Option<String>,
     device_owner: Option<String>,
+    /// The checkout kind each project's canvas was left with, put back when
+    /// the canvas returns to that project (see the state observer).
+    checkout_by_space: HashMap<String, CheckoutKind>,
     target_generation: u64,
     menu_geometry: HashMap<PickerKind, popover::MenuGeometry>,
     model_trigger_bounds: Option<gpui::Bounds<gpui::Pixels>>,
@@ -828,6 +1000,9 @@ pub struct Pickers {
     config_grace: Option<gpui::Bounds<gpui::Pixels>>,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
+    /// Each named instance's list: its provider's catalog plus the instance's
+    /// custom models, default first (rebuilt as catalogs land).
+    instance_models: HashMap<(HarnessId, String), Vec<Model>>,
     model_refresh_errors: HashMap<HarnessId, String>,
     /// The loaded harness list belongs to the previous device: reload it
     /// once, keeping its rows on screen meanwhile (see the state observer).
@@ -896,6 +1071,17 @@ pub struct Pickers {
     /// Last mid-session switch failure (shown in the ref popover).
     switch_error: Option<String>,
     mutate_task: Option<Task<()>>,
+    /// Most-recently-active projects, snapshotted for the current Space picker
+    /// session (ranking must not shift while the user is picking).
+    space_recent_rows: Vec<ProjectRow>,
+    /// Tap-vs-hold state for the project-picker shortcut.
+    space_hold: Option<SpaceShortcutHold>,
+    /// 1-based number key armed during an active hold (commits on key-up).
+    space_hold_armed: Option<usize>,
+    space_hold_task: Option<Task<()>>,
+    /// Show the recents-only hold view (persists after releasing the hold key
+    /// with no number chosen, per the design doc).
+    space_hold_view: bool,
     _search_events: Subscription,
     _state_observe: Subscription,
     _catalog_observe: Subscription,
@@ -966,6 +1152,8 @@ impl Pickers {
             | ComposerInputEvent::PastedText { .. }
             | ComposerInputEvent::PastedLongText(_)
             | ComposerInputEvent::OpenAttachment(_)
+            | ComposerInputEvent::AnnotationHovered(_)
+            | ComposerInputEvent::RecallStep { .. }
             | ComposerInputEvent::CursorMoved
             | ComposerInputEvent::ViewportChanged
             | ComposerInputEvent::MentionNavigate(_)
@@ -985,11 +1173,17 @@ impl Pickers {
                 this.switch_error = None;
             }
             // A space switch invalidates the branch draft + cache — the folder
-            // (and possibly the device) changed under them.
+            // (and possibly the device) changed under them. The checkout kind
+            // is the project's own: it is filed away on the way out and put
+            // back on return, so a visit elsewhere can't quietly turn "New
+            // worktree" into a run in the main checkout.
             let space = state.read(cx).selected_space.clone();
             let device = state.read(cx).effective_device_id();
             let device_changed = device != this.device_owner;
             if space != this.space_owner || device_changed {
+                if let Some(left) = this.space_owner.take() {
+                    this.checkout_by_space.insert(left, this.config.checkout);
+                }
                 this.space_owner = space;
                 this.device_owner = device;
                 this.setting_menu = None;
@@ -997,7 +1191,15 @@ impl Pickers {
                 this.held_ref = this.selected_ref().cloned().or(this.held_ref.take());
                 this.refs_task = None;
                 this.config.branch = None;
-                this.config.checkout = CheckoutKind::default();
+                this.config.checkout = match state.read(cx).selected_space_row() {
+                    // Only a git project can make a worktree.
+                    Some(space) if space.git_detected => this
+                        .checkout_by_space
+                        .get(&space.id)
+                        .copied()
+                        .unwrap_or_default(),
+                    _ => CheckoutKind::default(),
+                };
                 this.refs = Loadable::Idle;
                 this.refs_space = None;
             }
@@ -1066,6 +1268,7 @@ impl Pickers {
             state,
             space_owner,
             device_owner,
+            checkout_by_space: HashMap::new(),
             target_generation: 0,
             menu_geometry: HashMap::new(),
             model_trigger_bounds: None,
@@ -1111,6 +1314,7 @@ impl Pickers {
             active: 0,
             model_scroll: gpui::UniformListScrollHandle::new(),
             model_rows_cache: std::cell::RefCell::new(None),
+            instance_models: HashMap::new(),
             catalog_rev: 0,
             menu_bar: popover::MenuScrollbarState::default(),
             menu_scroll: gpui::ScrollHandle::new(),
@@ -1127,6 +1331,11 @@ impl Pickers {
             switch_task: None,
             switch_error: None,
             mutate_task: None,
+            space_recent_rows: Vec::new(),
+            space_hold: None,
+            space_hold_armed: None,
+            space_hold_task: None,
+            space_hold_view: false,
             _search_events: search_events,
             _state_observe: state_observe,
             _catalog_observe: catalog_observe,
@@ -1242,6 +1451,81 @@ impl Pickers {
         fresh.and_then(|list| offered_harnesses(list).first().map(|d| d.id))
     }
 
+    /// The provider instance the next run uses: the draft pick, the selected
+    /// chat's config, or (new-chat canvas) the instance last picked for the
+    /// harness while the device still offers it. `None` is the default.
+    fn effective_instance(&self, cx: &App) -> Option<String> {
+        if self.title.is_some() {
+            return None;
+        }
+        if self.config.harness.is_some() {
+            return self.config.instance.clone();
+        }
+        if let Some(chat) = self.state.read(cx).selected_chat_row() {
+            return chat.config.as_ref().and_then(|c| c.instance.clone());
+        }
+        let harness = self.effective_harness(cx)?;
+        let remembered = self.defaults.instance_for(harness)?;
+        self.harnesses
+            .ready()
+            .and_then(|list| list.iter().find(|d| d.id == harness))
+            .filter(|d| d.instances.iter().any(|i| i.id == remembered))
+            .map(|_| remembered.to_string())
+    }
+
+    /// The model list of one harness instance (`None` = default instance).
+    fn models_for(&self, harness: HarnessId, instance: Option<&str>) -> Option<&[Model]> {
+        match instance {
+            Some(id) => self
+                .instance_models
+                .get(&(harness, id.to_string()))
+                .map(Vec::as_slice)
+                .or_else(|| self.models.get(&harness)?.ready().map(Vec::as_slice)),
+            None => self.models.get(&harness)?.ready().map(Vec::as_slice),
+        }
+    }
+
+    /// Recompute every named instance's list from the loaded catalogs.
+    fn rebuild_instance_models(&mut self) {
+        self.instance_models.clear();
+        let Some(list) = self.harnesses.ready() else {
+            return;
+        };
+        for descriptor in list {
+            for instance in &descriptor.instances {
+                let base = self
+                    .models
+                    .get(&descriptor.id)
+                    .and_then(|l| l.ready())
+                    .cloned()
+                    .unwrap_or_default();
+                self.instance_models.insert(
+                    (descriptor.id, instance.id.clone()),
+                    zeron_harness::instance::instance_models(
+                        base,
+                        instance.default_model.as_deref(),
+                        &instance.custom_models,
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The display name of the effective instance, if a named one is picked.
+    fn effective_instance_name(&self, cx: &App) -> Option<String> {
+        let harness = self.effective_harness(cx)?;
+        let instance = self.effective_instance(cx)?;
+        let descriptor = self.harnesses.ready()?.iter().find(|d| d.id == harness)?;
+        Some(
+            descriptor
+                .instances
+                .iter()
+                .find(|i| i.id == instance)
+                .map(|i| i.name.clone())
+                .unwrap_or(instance),
+        )
+    }
+
     /// Effective model id: the draft pick, the selected chat's config, or (on
     /// the new-chat canvas) the remembered last-used model for the harness.
     fn effective_model_id<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
@@ -1292,14 +1576,19 @@ impl Pickers {
             // to clamp against); it resolves to a concrete level on load.
             return explicit;
         }
-        clamp_reasoning(explicit, &self.trait_ladder(cx))
+        clamp_reasoning(
+            explicit,
+            self.selected_model(cx).map(|m| m.id.as_str()),
+            &self.trait_ladder(cx),
+        )
     }
 
     /// Only an implicit selection follows the harness default. An explicit ID
     /// absent from the live catalog keeps its identity and remembered chip label.
     fn selected_model<'a>(&'a self, cx: &'a App) -> Option<&'a Model> {
         let harness = self.effective_harness(cx)?;
-        let models = self.models.get(&harness)?.ready()?;
+        let instance = self.effective_instance(cx);
+        let models = self.models_for(harness, instance.as_deref())?;
         let selected = self.effective_model_id(cx);
         // An unset title model means "cheapest", not the catalog default.
         if self.title.is_some() && selected.is_none() {
@@ -1313,7 +1602,10 @@ impl Pickers {
             return ModelName::None { no_agents: true };
         }
         if let Some(label) = self.selected_model_label(cx) {
-            return ModelName::Named(label.into());
+            return ModelName::Named(match self.effective_instance_name(cx) {
+                Some(instance) => format!("{label} · {instance}").into(),
+                None => label.into(),
+            });
         }
         // A list still from the previous device is loading for this one.
         let catalog_loading = self.harnesses_stale
@@ -1418,6 +1710,7 @@ impl Pickers {
         if harness.is_some_and(|h| self.stale_models.contains(&h)) {
             return ResolvedRunConfig {
                 harness,
+                instance: self.effective_instance(cx),
                 model: self.effective_model_id(cx).map(str::to_string),
                 reasoning: self.explicit_reasoning(cx),
                 model_options: self.explicit_options(cx),
@@ -1426,6 +1719,7 @@ impl Pickers {
         }
         ResolvedRunConfig {
             harness,
+            instance: self.effective_instance(cx),
             model: self
                 .selected_model(cx)
                 .map(|m| m.id.clone())
@@ -1527,6 +1821,8 @@ impl Pickers {
         self.setting_bounds = None;
         self.close_config();
         self.menu_bar = popover::MenuScrollbarState::default();
+        self.clear_space_hold();
+        self.space_hold_view = false;
         if self.open.begin_close() {
             popover::reap_popup(cx, |pickers: &mut Self| &mut pickers.open);
         }
@@ -1561,6 +1857,145 @@ impl Pickers {
         }
     }
 
+    /// Most-recently-active projects (by project identity), snapshotted for
+    /// the open Space picker session so the ranking never shifts mid-pick.
+    fn snapshot_space_recents(&mut self, cx: &App) {
+        let state = self.state.read(cx);
+        let ranked = zeron_proto::view::rank_spaces_by_recent_activity(&state.spaces, &state.chats);
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for space in ranked {
+            let key = zeron_proto::view::project_key(&space);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let name = state.representative_space(&space).display_name().to_string();
+            rows.push(ProjectRow { key, name });
+            if rows.len() >= SPACE_JUMP_RECENTS {
+                break;
+            }
+        }
+        self.space_recent_rows = rows;
+    }
+
+    fn clear_space_hold(&mut self) {
+        self.space_hold = None;
+        self.space_hold_armed = None;
+        self.space_hold_task = None;
+    }
+
+    /// Open the project picker from the new-session shortcut with tap-vs-hold:
+    /// tap opens the normal popover; holding past the threshold shows the top
+    /// recents badged 1–4.
+    pub fn open_project_picker_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_kind() == Some(PickerKind::Space) && self.space_hold.is_some() {
+            // A repeat key-down while holding is ignored.
+            return;
+        }
+        let was_open = self.open_kind() == Some(PickerKind::Space);
+        self.snapshot_space_recents(cx);
+        if !was_open {
+            // Opens with normal behavior (snapshot/clear happens inside toggle,
+            // then we arm hold below).
+            self.toggle(PickerKind::Space, window, cx);
+        }
+        self.snapshot_space_recents(cx);
+        self.space_hold_view = false;
+        self.space_hold_armed = None;
+        self.space_hold = Some(SpaceShortcutHold::Pending);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPACE_HOLD_THRESHOLD).await;
+            this.update(cx, |this, cx| {
+                if this.open_kind() == Some(PickerKind::Space)
+                    && this.space_hold == Some(SpaceShortcutHold::Pending)
+                {
+                    this.space_hold = Some(SpaceShortcutHold::Active);
+                    this.space_hold_view = true;
+                    this.active = 0;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.space_hold_task = Some(task);
+        cx.notify();
+    }
+
+    /// Key-up for the shortcut or number keys while the Space hold is active.
+    pub fn on_space_key_up(
+        &mut self,
+        key: &str,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_kind() != Some(PickerKind::Space) {
+            self.clear_space_hold();
+            return;
+        }
+        match self.space_hold {
+            Some(SpaceShortcutHold::Pending) => {
+                // Releasing the shortcut before the threshold: tap — leave the
+                // normal popover open.
+                if Self::is_space_shortcut_key(key) {
+                    self.clear_space_hold();
+                    cx.notify();
+                }
+            }
+            Some(SpaceShortcutHold::Active) => {
+                if let Some(digit) = Self::digit_key(key) {
+                    if digit >= 1 && digit <= SPACE_HOLD_RECENTS {
+                        // Arm/commit on number key-up while holding.
+                        if self.space_hold_armed == Some(digit) {
+                            self.commit_space_recent(digit, cx);
+                            return;
+                        }
+                        // Accept commit on key-up even if we missed arming.
+                        self.commit_space_recent(digit, cx);
+                        return;
+                    }
+                }
+                if Self::is_space_shortcut_key(key) {
+                    // Released hold key with no committed number: keep the
+                    // recents view open as a normal popover.
+                    self.space_hold = None;
+                    self.space_hold_armed = None;
+                    self.space_hold_task = None;
+                    self.space_hold_view = true;
+                    cx.notify();
+                }
+            }
+            None => {
+                // "Numbers always live" commits on key-down in normal mode, so
+                // key-up is a no-op here.
+            }
+        }
+    }
+
+    fn is_space_shortcut_key(key: &str) -> bool {
+        // The default shortcut is mod-p; accept "p" (and "P") as the
+        // non-modifier release key. A re-bound shortcut may differ, but
+        // tap-vs-hold is best-effort on the common case.
+        key.eq_ignore_ascii_case("p")
+    }
+
+    fn digit_key(key: &str) -> Option<usize> {
+        match key {
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => key.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn commit_space_recent(&mut self, n: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.space_recent_rows.get(n.saturating_sub(1)).cloned() {
+            self.clear_space_hold();
+            self.space_hold_view = false;
+            self.pick_project(row.key, cx);
+        } else {
+            self.clear_space_hold();
+            cx.notify();
+        }
+    }
+
     fn toggle(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
         // A press that found this picker open closes it — the card's
         // `on_mouse_down_out` already began the close on that same press,
@@ -1583,6 +2018,11 @@ impl Pickers {
             self.effort_dragging = false;
             self.compact_keyboard = false;
             self.compact_motion = compact::CompactMotion::default();
+        }
+        if kind == PickerKind::Space {
+            self.snapshot_space_recents(cx);
+            self.clear_space_hold();
+            self.space_hold_view = false;
         }
         self.open.open(kind);
         self.focus_on_mount = true;
@@ -1766,6 +2206,7 @@ impl Pickers {
                     },
                     Err(err) => Loadable::Error(err.to_string()),
                 };
+                pickers.rebuild_instance_models();
                 pickers.prefetch_models(false, cx);
                 cx.notify();
             })
@@ -1926,6 +2367,7 @@ impl Pickers {
             }
         }
         self.models.insert(harness, loaded);
+        self.rebuild_instance_models();
         self.catalog_rev += 1;
         // A list that landed while its popover is open re-anchors the
         // keyboard highlight onto the selected row (it sat at 0 while
@@ -2126,6 +2568,7 @@ impl Pickers {
                 .unwrap_or_default();
             self.update_chat_config(cx, move |config| {
                 config.harness = harness;
+                config.instance = None;
                 config.model = model;
                 config.reasoning = reasoning;
                 config.model_options = options;
@@ -2136,6 +2579,16 @@ impl Pickers {
             // defaults fallback; a foreign pick must not linger.
             self.config.model = None;
             self.config.reasoning = None;
+            self.config.instance = self
+                .defaults
+                .instance_for(harness)
+                .filter(|id| {
+                    self.harnesses
+                        .ready()
+                        .and_then(|list| list.iter().find(|d| d.id == harness))
+                        .is_some_and(|d| d.instances.iter().any(|i| i.id == *id))
+                })
+                .map(str::to_owned);
         }
         self.config.harness = Some(harness);
         if self.title.is_none() {
@@ -2146,6 +2599,54 @@ impl Pickers {
         self.ensure_models(harness, false, cx);
         // Re-anchor the keyboard highlight onto the new harness's selected row.
         self.active = self.selected_model_index(cx);
+        cx.notify();
+    }
+
+    /// Seed the new-session draft from an existing chat's run config
+    /// ("Run this on a schedule…") without touching the remembered
+    /// defaults. `None`s keep the current draft value.
+    pub(crate) fn prefill_draft(
+        &mut self,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+        reasoning: Option<ReasoningLevel>,
+        access_mode: Option<AccessMode>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.read(cx).selected_chat.is_some() {
+            return;
+        }
+        if let Some(harness) = harness {
+            self.config.harness = Some(harness);
+            self.config.model = model;
+            self.config.reasoning = reasoning;
+            self.ensure_models(harness, false, cx);
+        }
+        if let Some(mode) = access_mode {
+            self.config.access_mode = Some(mode);
+        }
+        cx.notify();
+    }
+
+    /// Switch the run to one of the effective harness's instances (`None`:
+    /// its default instance). New chats remember the pick per harness.
+    fn pick_instance(&mut self, instance: Option<String>, cx: &mut Context<Self>) {
+        if self.title.is_some() || self.effective_instance(cx) == instance {
+            return;
+        }
+        if self.state.read(cx).selected_chat.is_some() && self.config.harness.is_none() {
+            self.update_chat_config(cx, move |config| config.instance = instance);
+        } else {
+            if self.config.harness.is_none() {
+                self.config.harness = self.effective_harness(cx);
+            }
+            self.config.instance = instance.clone();
+            if let Some(harness) = self.effective_harness(cx) {
+                self.defaults.remember_instance(harness, instance);
+                self.save_defaults();
+            }
+        }
+        self.catalog_rev += 1;
         cx.notify();
     }
 
@@ -2286,7 +2787,8 @@ impl Pickers {
                 ladder = descriptor.reasoning_levels.clone();
             }
             if !ladder.is_empty() {
-                config.reasoning = clamp_reasoning(config.reasoning, &ladder);
+                config.reasoning =
+                    clamp_reasoning(config.reasoning, config.model.as_deref(), &ladder);
             }
             // Options likewise: a model switch must not carry picks the new
             // model doesn't offer (e.g. a 1M context onto Haiku).
@@ -2380,6 +2882,7 @@ impl Pickers {
             query: self.search.read(cx).text().trim().to_string(),
             rail: self.model_rail,
             effective: self.effective_harness(cx),
+            instance: self.effective_instance(cx),
             locked: self.harness_locked(cx),
             catalog_rev: self.catalog_rev,
             selected: self.effective_model_id(cx).map(str::to_owned),
@@ -2419,15 +2922,33 @@ impl Pickers {
             },
             |harness, model| favorites.contains(&(harness, model)),
         );
+        // Named instances list under their provider, after its default rows.
+        rows.extend(instance_model_rows(
+            &query,
+            self.model_rail,
+            effective,
+            &descriptors,
+            |harness, instance| {
+                self.instance_models
+                    .get(&(harness, instance.to_string()))
+                    .map(Vec::as_slice)
+            },
+            |harness, model| favorites.contains(&(harness, model)),
+        ));
+        let instance = self.effective_instance(cx);
+        // A started chat keeps its instance like it keeps its harness: its
+        // provider session lives in that instance's config dir.
+        if self.harness_locked(cx) {
+            rows.retain(|row| row.harness != effective.unwrap_or(row.harness) || row.instance == instance);
+        }
         // This row belongs only to the current selection. It is never merged
         // into the fresh catalog or made available as a new choice elsewhere.
         if self.model_rail == ModelRail::Harness
             && let Some(harness) = effective
             && let Some(id) = self.effective_model_id(cx)
             && self
-                .models
-                .get(&harness)
-                .and_then(Loadable::ready)
+                .models_for(harness, instance.as_deref())
+                .filter(|_| self.models.get(&harness).and_then(Loadable::ready).is_some())
                 .is_some_and(|models| !models.iter().any(|m| m.id == id))
             && let Some(descriptor) = descriptors.iter().find(|d| d.id == harness)
         {
@@ -2443,6 +2964,7 @@ impl Pickers {
                     0,
                     ModelRowData {
                         harness,
+                        instance: instance.clone(),
                         harness_name: descriptor.name.clone().into(),
                         selected_only: true,
                         ambiguous: false,
@@ -2471,10 +2993,13 @@ impl Pickers {
             .effective_model_id(cx)
             .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()));
         let effective = self.effective_harness(cx);
+        let instance = self.effective_instance(cx);
         self.model_rows(cx)
             .iter()
             .position(|row| {
-                Some(row.harness) == effective && selected == Some(row.model.id.as_str())
+                Some(row.harness) == effective
+                    && row.instance == instance
+                    && selected == Some(row.model.id.as_str())
             })
             .unwrap_or(0)
     }
@@ -2514,6 +3039,12 @@ impl Pickers {
                 return;
             }
             self.pick_harness(row.harness, cx);
+        }
+        if self.effective_instance(cx) != row.instance {
+            if self.harness_locked(cx) {
+                return;
+            }
+            self.pick_instance(row.instance.clone(), cx);
         }
         self.pick_model(row.model.id, cx);
         if self.compact_model_picker(cx) {
@@ -2810,6 +3341,17 @@ impl Pickers {
         };
         if let Some(space) = state.selected_space_row() {
             let members = state.project_members(space);
+            // Devices without a checkout offer to receive the project.
+            let adds = state
+                .add_targets(space, chrono::Utc::now())
+                .into_iter()
+                .map(|target| DeviceRow {
+                    device_id: target.device_id.clone(),
+                    name: format!("Add to {}…", target.name),
+                    space: None,
+                    detail: None,
+                    add: Some(target),
+                });
             return members
                 .iter()
                 .map(|member| {
@@ -2823,8 +3365,10 @@ impl Pickers {
                         name: device_name(&member.device_id),
                         space: Some((*member).clone()),
                         detail: shared.then(|| member.path.clone()),
+                        add: None,
                     }
                 })
+                .chain(adds)
                 .collect();
         }
         let mut devices: Vec<&zeron_proto::Device> = state.devices.iter().collect();
@@ -2842,6 +3386,7 @@ impl Pickers {
                 name: device.name.clone(),
                 space: None,
                 detail: None,
+                add: None,
             })
             .collect()
     }
@@ -2876,7 +3421,7 @@ impl Pickers {
             .iter()
             .position(|row| match &row.space {
                 Some(space) => selected.as_deref() == Some(space.id.as_str()),
-                None => effective.as_deref() == Some(row.device_id.as_str()),
+                None => row.add.is_none() && effective.as_deref() == Some(row.device_id.as_str()),
             })
             .unwrap_or(0)
     }
@@ -2884,6 +3429,20 @@ impl Pickers {
     /// A device row picks the project's checkout there, or — without a
     /// project — the device itself.
     fn pick_device_row(&mut self, row: DeviceRow, cx: &mut Context<Self>) {
+        if let Some(target) = row.add {
+            if target.disabled.is_some() {
+                return;
+            }
+            let Some(space_id) = self.state.read(cx).selected_space.clone() else {
+                return;
+            };
+            self.close(cx);
+            self.state.update(cx, |state, cx| {
+                state.add_to_device_request = Some((space_id, target.device_id));
+                cx.notify();
+            });
+            return;
+        }
         match row.space {
             Some(space) => self.pick_space(space.id, cx),
             None => self.pick_device(row.device_id, cx),
@@ -2940,9 +3499,15 @@ impl Pickers {
                                     Some(space) => {
                                         selected_space.as_deref() == Some(space.id.as_str())
                                     }
-                                    None => effective.as_deref() == Some(row.device_id.as_str()),
+                                    None => {
+                                        row.add.is_none()
+                                            && effective.as_deref() == Some(row.device_id.as_str())
+                                    }
                                 };
                                 let detail = row.detail.clone().map(SharedString::from);
+                                let adding = row.add.is_some();
+                                let disabled =
+                                    row.add.as_ref().and_then(|target| target.disabled.clone());
                                 popover::picker_row(
                                     &theme,
                                     is_selected,
@@ -2953,6 +3518,19 @@ impl Pickers {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pick_device_row(row.clone(), cx);
                                 }))
+                                .when(adding, |el| {
+                                    el.text_color(theme.text_muted).child(
+                                        crate::icons::icon(crate::icons::ADD_CIRCLE)
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .text_color(theme.text_muted),
+                                    )
+                                })
+                                .when_some(disabled, |el, reason| {
+                                    el.opacity(0.45)
+                                        .cursor_default()
+                                        .tooltip(crate::settings::widgets::text_tooltip(reason))
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -3012,93 +3590,155 @@ impl Pickers {
     /// No per-row `@ device` tag — the device chip next door picks the host.
     fn render_space_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
-        let rows = self.filtered_project_rows(cx);
+        let search_empty = self.search.read(cx).text().is_empty();
+        let hold_view =
+            self.space_hold_view && search_empty && !self.space_recent_rows.is_empty();
         let selected = self
             .state
             .read(cx)
             .selected_space_row()
             .map(zeron_proto::view::project_key);
         let active = self.active;
-        let no_project_index = rows.len();
-        let scrollbar = popover::rail(self, "space-scrollbar", &theme, cx);
-        let (spaces, profile): (Vec<Option<zeron_proto::Space>>, Option<String>) = {
-            let state = self.state.read(cx);
-            (
-                rows.iter()
-                    .map(|row| {
-                        state
-                            .spaces
-                            .iter()
-                            .find(|space| zeron_proto::view::project_key(space) == row.key)
-                            .cloned()
-                    })
-                    .collect(),
-                match &state.auth {
-                    Some(zeron_proto::AuthState::SignedIn { user, org_id }) => {
-                        Some(format!("{}:{org_id:?}", user.id))
-                    }
-                    _ => None,
-                },
-            )
-        };
-        let icons: Vec<AnyElement> = rows
-            .iter()
-            .zip(&spaces)
-            .map(|(row, space)| {
-                self.project_icons.render(
-                    &self.state,
-                    space.as_ref(),
-                    profile.clone(),
-                    selected.as_deref() == Some(row.key.as_str()),
-                    cx,
-                )
-            })
-            .collect();
-        let body: AnyElement = if rows.is_empty() {
-            // Distinguish "the filter ate everything" from "no projects yet".
-            let empty: &str = if self.search.read(cx).text().is_empty() {
-                "No projects yet."
-            } else {
-                "No projects match."
-            };
+
+        let body: AnyElement = if hold_view {
+            let recents = self
+                .space_recent_rows
+                .iter()
+                .take(SPACE_HOLD_RECENTS)
+                .cloned()
+                .collect::<Vec<_>>();
             div()
-                .p(px(Theme::SPACE_SM))
-                .text_size(crate::typography::ui_rems(12.0))
-                .text_color(theme.text_faint)
-                .child(SharedString::from(empty.to_string()))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(Theme::SPACE_XS))
+                .children(recents.into_iter().enumerate().map(|(ix, row)| {
+                    let n = ix + 1;
+                    let is_selected = selected.as_deref() == Some(row.key.as_str());
+                    let armed = self.space_hold_armed == Some(n);
+                    let key = row.key.clone();
+                    let label: SharedString = row.name.into();
+                    let badge_bg = if armed || ix == active {
+                        theme.accent.opacity(0.22)
+                    } else {
+                        theme.surface_raised
+                    };
+                    let badge_text = if armed { theme.accent } else { theme.text_muted };
+                    popover::picker_row(
+                        &theme,
+                        is_selected,
+                        ix == active,
+                        format!("space-recent-{ix}"),
+                    )
+                    .id(("space-recent", ix))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_project(key.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(badge_text)
+                            .child(SharedString::from(n.to_string())),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                }))
                 .into_any_element()
         } else {
-            popover::menu_scroll_host("space-list-host")
-                .on_hover(cx.listener(Self::on_menu_list_hover))
-                .child(popover::faded_menu_list(
-                    &self.menu_scroll,
-                    popover::menu_scroll_list("space-list", &self.menu_scroll)
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .max_h(px(self.list_budget(152.0)))
-                        .children(rows.into_iter().zip(icons).enumerate().map(
-                            |(ix, (row, art))| {
-                                let label: SharedString = row.name.into();
-                                let is_selected = selected.as_deref() == Some(row.key.as_str());
-                                let key = row.key;
-                                popover::picker_row(
-                                    &theme,
-                                    is_selected,
-                                    ix == active,
-                                    format!("space-row-{ix}"),
-                                )
-                                .id(("space-row", ix))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_project(key.clone(), cx);
-                                }))
-                                .child(popover::picker_icon_slot(art))
-                                .child(div().flex_1().min_w_0().truncate().child(label))
-                            },
-                        )),
-                ))
-                .children(scrollbar)
-                .into_any_element()
+            let rows = self.filtered_project_rows(cx);
+            let scrollbar = popover::rail(self, "space-scrollbar", &theme, cx);
+            let (spaces, profile): (Vec<Option<zeron_proto::Space>>, Option<String>) = {
+                let state = self.state.read(cx);
+                (
+                    rows.iter()
+                        .map(|row| {
+                            state
+                                .spaces
+                                .iter()
+                                .find(|space| zeron_proto::view::project_key(space) == row.key)
+                                .cloned()
+                        })
+                        .collect(),
+                    match &state.auth {
+                        Some(zeron_proto::AuthState::SignedIn { user, org_id }) => {
+                            Some(format!("{}:{org_id:?}", user.id))
+                        }
+                        _ => None,
+                    },
+                )
+            };
+            let icons: Vec<AnyElement> = rows
+                .iter()
+                .zip(&spaces)
+                .map(|(row, space)| {
+                    self.project_icons.render(
+                        &self.state,
+                        space.as_ref(),
+                        profile.clone(),
+                        selected.as_deref() == Some(row.key.as_str()),
+                        cx,
+                    )
+                })
+                .collect();
+            if rows.is_empty() {
+                let empty: &str = if search_empty {
+                    "No projects yet."
+                } else {
+                    "No projects match."
+                };
+                div()
+                    .p(px(Theme::SPACE_SM))
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(empty.to_string()))
+                    .into_any_element()
+            } else {
+                popover::menu_scroll_host("space-list-host")
+                    .on_hover(cx.listener(Self::on_menu_list_hover))
+                    .child(popover::faded_menu_list(
+                        &self.menu_scroll,
+                        popover::menu_scroll_list("space-list", &self.menu_scroll)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .max_h(px(self.list_budget(152.0)))
+                            .children(rows.into_iter().zip(icons).enumerate().map(
+                                |(ix, (row, art))| {
+                                    let label: SharedString = row.name.into();
+                                    let is_selected =
+                                        selected.as_deref() == Some(row.key.as_str());
+                                    let key = row.key;
+                                    popover::picker_row(
+                                        &theme,
+                                        is_selected,
+                                        ix == active,
+                                        format!("space-row-{ix}"),
+                                    )
+                                    .id(("space-row", ix))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_project(key.clone(), cx);
+                                    }))
+                                    .child(popover::picker_icon_slot(art))
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                },
+                            )),
+                    ))
+                    .children(scrollbar)
+                    .into_any_element()
+            }
+        };
+
+        let no_project_index = if hold_view {
+            usize::MAX
+        } else {
+            self.filtered_project_rows(cx).len()
         };
         let no_project = popover::picker_row(
             &theme,
@@ -3121,7 +3761,6 @@ impl Pickers {
                 .truncate()
                 .child("Don't work in a project"),
         );
-        // Action row under a hairline: mint a project.
         let new_project = popover::picker_row(&theme, false, false, "project-new".to_string())
             .id("project-new")
             .on_click(cx.listener(|this, _, window, cx| {
@@ -3144,13 +3783,14 @@ impl Pickers {
         div()
             .flex()
             .flex_col()
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                this.on_space_key_up(event.keystroke.key.as_str(), window, cx);
+            }))
             .child(self.search_box(&theme))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    // Same 2px rhythm as the list's own row gap — the action
-                    // rows sat flush while list rows breathed (user report).
                     .gap(px(2.0))
                     .child(body)
                     .child(popover::picker_divider())
@@ -3167,6 +3807,13 @@ impl Pickers {
             self.pick_ref(row, cx);
         }
         if self.open_kind() == Some(PickerKind::Space) {
+            if self.space_hold_view && self.search.read(cx).text().is_empty() {
+                let ix = if self.active == NO_ACTIVE_ROW { 0 } else { self.active };
+                if ix < self.space_recent_rows.len().min(SPACE_HOLD_RECENTS) {
+                    self.commit_space_recent(ix + 1, cx);
+                }
+                return;
+            }
             let rows = self.filtered_project_rows(cx);
             if let Some(row) = rows.get(self.active) {
                 self.pick_project(row.key.clone(), cx);
@@ -3191,6 +3838,53 @@ impl Pickers {
         // animation — keys must not drive a dying popover.
         if !self.open.is_open() {
             return;
+        }
+        if self.open_kind() == Some(PickerKind::Space) {
+            let search_empty = self.search.read(cx).text().is_empty();
+            if search_empty
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.platform
+            {
+                if let Some(n) = Self::digit_key(event.keystroke.key.as_str()) {
+                    if (1..=SPACE_JUMP_RECENTS).contains(&n) {
+                        // Active hold: 1-4 arm on key-down, commit on key-up.
+                        if self.space_hold == Some(SpaceShortcutHold::Active)
+                            && (1..=SPACE_HOLD_RECENTS).contains(&n)
+                        {
+                            self.space_hold_armed = Some(n);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        // Pending hold: a number arms the hold selection.
+                        if self.space_hold == Some(SpaceShortcutHold::Pending)
+                            && (1..=SPACE_HOLD_RECENTS).contains(&n)
+                        {
+                            self.space_hold_armed = Some(n);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        // Numbers always live outside an active hold gesture.
+                        if self.space_hold.is_none() {
+                            self.commit_space_recent(n, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
+            }
+            // In the hold-recents view, Enter commits the highlighted recent.
+            if self.space_hold_view && event.keystroke.key == "enter" {
+                let ix = if self.active == NO_ACTIVE_ROW { 0 } else { self.active };
+                let n = ix + 1;
+                if n <= self.space_recent_rows.len().min(SPACE_HOLD_RECENTS) {
+                    self.commit_space_recent(n, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         }
         if self.open_kind() == Some(PickerKind::HarnessModel) && self.compact_model_picker(cx) {
             // Escape only steps back a page or closes a submenu: it should
@@ -3258,10 +3952,15 @@ impl Pickers {
             return;
         }
         // ⌘1…⌘9 jump-picks the Nth visible model row (t3 modelPickerKeys;
-        // the chips on the rows advertise these).
+        // the chips on the rows advertise these). Read the digit through the
+        // layout: AZERTY types ⌘1 as ⌘&.
         if self.open_kind() == Some(PickerKind::HarnessModel)
             && event.keystroke.modifiers.platform
-            && let Ok(n) = event.keystroke.key.parse::<usize>()
+            && let Some(n) = crate::settings::canonical_key(
+                &event.keystroke.key,
+                &crate::settings::key_equivalents(cx),
+            )
+            .and_then(|key| key.parse::<usize>().ok())
             && (1..=9).contains(&n)
         {
             self.activate_model_index(n - 1, cx);
@@ -3294,7 +3993,13 @@ impl Pickers {
                                 self.setting_groups(cx).len()
                             }
                     }
-                    Some(PickerKind::Space) => self.filtered_project_rows(cx).len() + 1,
+                    Some(PickerKind::Space) => {
+                        if self.space_hold_view {
+                            self.space_recent_rows.len().min(SPACE_HOLD_RECENTS)
+                        } else {
+                            self.filtered_project_rows(cx).len() + 1
+                        }
+                    }
                     Some(PickerKind::Device) => self.filtered_device_rows(cx).len(),
                     Some(PickerKind::Access) => AccessMode::ALL.len(),
                     None => 0,
@@ -4260,13 +4965,7 @@ impl Pickers {
                                         selected.as_deref() == Some(row.name.as_str());
                                     // Right-aligned muted tag (t3code `text-[10px]
                                     // text-muted-foreground/45`): current beats worktree.
-                                    let tag: Option<&'static str> = if row.current {
-                                        Some("current")
-                                    } else if row.worktree_path.is_some() {
-                                        Some("worktree")
-                                    } else {
-                                        None
-                                    };
+                                    let tag = ref_tag(&row);
                                     let is_switching =
                                         switching.as_deref() == Some(row.name.as_str());
                                     popover::picker_row(
@@ -4591,6 +5290,9 @@ impl Pickers {
         tabs = tabs.child(
             div()
                 .id("model-tab-favorites")
+                .role(gpui::Role::Tab)
+                .aria_label("Starred")
+                .aria_selected(favorites_view)
                 .relative()
                 .w(px(32.0))
                 .h(px(32.0))
@@ -4602,6 +5304,7 @@ impl Pickers {
                 .when(!favorites_view, |el| {
                     el.hover(|s| s.bg(crate::theme::ink(0.06)))
                 })
+                .tooltip(|_, cx| cx.new(|_| compact::PickerHint("Starred".into())).into())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.setting_menu = None;
                     this.model_rail = ModelRail::Favorites;
@@ -4628,10 +5331,14 @@ impl Pickers {
             let harness = descriptor.id;
             let is_viewed = !favorites_view && effective == Some(harness);
             let (icon_path, tint) = harness_brand_icon(harness);
+            let name: SharedString = descriptor.name.clone().into();
             tabs =
                 tabs.child(
                     div()
                         .id(("harness-tab", ix))
+                        .role(gpui::Role::Tab)
+                        .aria_label(name.clone())
+                        .aria_selected(is_viewed)
                         .relative()
                         .w(px(32.0))
                         .h(px(32.0))
@@ -4641,6 +5348,7 @@ impl Pickers {
                         .justify_center()
                         .cursor_pointer()
                         .when(!is_viewed, |el| el.hover(|s| s.bg(crate::theme::ink(0.06))))
+                        .tooltip(move |_, cx| cx.new(|_| compact::PickerHint(name.clone())).into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.setting_menu = None;
                             this.model_rail = ModelRail::Harness;
@@ -4848,6 +5556,7 @@ impl Pickers {
         let theme = Theme::of(cx).for_popup();
         let effective = self.effective_harness(cx);
         let is_selected = Some(row.harness) == effective
+            && row.instance == self.effective_instance(cx)
             && self
                 .effective_model_id(cx)
                 .or_else(|| self.selected_model(cx).map(|m| m.id.as_str()))
@@ -4857,6 +5566,16 @@ impl Pickers {
         let (icon_path, tint) = harness_brand_icon(row.harness);
         let label: SharedString = row.model.label.clone().into();
         let harness_name = row.harness_name.clone();
+        // A named instance's rows carry its name inline on a harness tab.
+        let instance_tag: Option<SharedString> = row.instance.as_ref().map(|_| {
+            SharedString::from(
+                harness_name
+                    .rsplit(" · ")
+                    .next()
+                    .unwrap_or(harness_name.as_ref())
+                    .to_owned(),
+            )
+        });
         let harness = row.harness;
         let star_model = row.model.id.clone();
         // Rows show only the model name. The description appears only to
@@ -4924,6 +5643,18 @@ impl Pickers {
                         .text_color(theme.text)
                         .child(label),
                 )
+                .when_some(instance_tag, |el, tag| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(crate::theme::ink(0.06))
+                            .text_size(crate::typography::ui_rems(10.5))
+                            .text_color(theme.text_muted)
+                            .child(tag),
+                    )
+                })
                 .when_some(attribution, |el, attribution| {
                     el.child(
                         div()
@@ -4998,7 +5729,8 @@ impl Pickers {
             }))
             .child(body);
         if ix < 9 {
-            el = el.child(popover::kbd_hint(&theme, &format!("⌘{}", ix + 1)));
+            let key = crate::settings::bound_key(&(ix + 1).to_string());
+            el = el.child(popover::kbd_hint(&theme, &format!("⌘{key}")));
         }
         // A model configured in place opens its settings card on hover.
         // The title picker has no settings, so no card either.
@@ -5077,6 +5809,14 @@ impl Pickers {
                 ));
             }
         }
+        // The compact picker's wording: the name tells a screen reader's
+        // list of stars apart.
+        let star_hint: SharedString = if is_fav {
+            format!("Remove {} from favorites", row.model.label)
+        } else {
+            format!("Add {} to favorites", row.model.label)
+        }
+        .into();
         el = el.child(
             div()
                 .id(("model-star", ix))
@@ -5089,6 +5829,14 @@ impl Pickers {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(crate::theme::ink(0.08)))
+                .role(gpui::Role::Button)
+                .aria_label(star_hint.clone())
+                .aria_toggled(if is_fav {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .tooltip(move |_, cx| cx.new(|_| compact::PickerHint(star_hint.clone())).into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.toggle_model_favorite(harness, &star_model, cx);
@@ -5287,7 +6035,11 @@ impl Pickers {
         } else {
             row.model.reasoning_levels.clone()
         };
-        let reasoning = clamp_reasoning(self.effective_reasoning(cx), &levels);
+        let reasoning = clamp_reasoning(
+            self.effective_reasoning(cx),
+            Some(row.model.id.as_str()),
+            &levels,
+        );
         let selections = offered_options(
             &row.model,
             self.defaults
@@ -5914,7 +6666,7 @@ fn build_setting_groups(
 ) -> Vec<SettingGroup> {
     let mut groups = Vec::new();
     if !levels.is_empty() {
-        let default = default_reasoning(&levels);
+        let default = default_reasoning(model.map(|m| m.id.as_str()), &levels);
         groups.push(SettingGroup {
             id: ModelSetting::Reasoning,
             label: "Reasoning".into(),
@@ -5988,6 +6740,61 @@ fn tab_indicator(tint: gpui::Hsla) -> gpui::Div {
 /// hid the rail): on a harness tab it ranks that harness's models only, on
 /// the favorites tab it ranks the starred set. Without a query, a harness
 /// tab lists its catalog stars-first and the favorites tab lists every star.
+/// One provider's instance groups in picker order: the default instance
+/// first, then each named instance as `Provider · Name`.
+pub(crate) fn instance_groups(descriptor: &HarnessDescriptor) -> Vec<(Option<String>, String)> {
+    std::iter::once((None, descriptor.name.clone()))
+        .chain(descriptor.instances.iter().map(|instance| {
+            (
+                Some(instance.id.clone()),
+                format!("{} · {}", descriptor.name, instance.name),
+            )
+        }))
+        .collect()
+}
+
+/// The named instances' rows, scoped exactly like [`scoped_model_rows`]
+/// (search, rail, effective harness) and grouped under their provider.
+fn instance_model_rows<'a>(
+    query: &str,
+    rail: ModelRail,
+    effective: Option<HarnessId>,
+    descriptors: &[HarnessDescriptor],
+    models_for: impl Fn(HarnessId, &str) -> Option<&'a [Model]>,
+    is_favorite: impl Fn(HarnessId, &str) -> bool,
+) -> Vec<ModelRowData> {
+    let mut rows = Vec::new();
+    for descriptor in descriptors {
+        for (instance, name) in instance_groups(descriptor).into_iter().skip(1) {
+            let Some(id) = instance else { continue };
+            let Some(models) = models_for(descriptor.id, &id) else {
+                continue;
+            };
+            let group = HarnessDescriptor {
+                name,
+                instances: Vec::new(),
+                ..descriptor.clone()
+            };
+            rows.extend(
+                scoped_model_rows(
+                    query,
+                    rail,
+                    effective,
+                    std::slice::from_ref(&group),
+                    |_| Some(models),
+                    &is_favorite,
+                )
+                .into_iter()
+                .map(|row| ModelRowData {
+                    instance: Some(id.clone()),
+                    ..row
+                }),
+            );
+        }
+    }
+    rows
+}
+
 fn scoped_model_rows<'a>(
     query: &str,
     rail: ModelRail,
@@ -5998,6 +6805,7 @@ fn scoped_model_rows<'a>(
 ) -> Vec<ModelRowData> {
     let row = |descriptor: &HarnessDescriptor, model: &Model| ModelRowData {
         harness: descriptor.id,
+        instance: None,
         harness_name: SharedString::from(descriptor.name.clone()),
         model: model.clone(),
         selected_only: false,
@@ -6199,12 +7007,15 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
         HarnessId::Grok => (crate::icons::GROK_MARK, None),
         // Nous Research's mark (the Hermes product icon), monochrome.
         HarnessId::Hermes => (crate::icons::HERMES_MARK, None),
+        HarnessId::Fx => (crate::icons::FX_MARK, None),
         HarnessId::Pi => (crate::icons::PI_MARK, None),
         // No Muse brand mark ships yet; the neutral bot glyph stands in.
         HarnessId::Muse => (crate::icons::BOT, None),
         // The pixel-"o" from opencode's wordmark (their favicon), monochrome.
         HarnessId::Opencode => (crate::icons::OPENCODE_MARK, None),
         HarnessId::Antigravity => (crate::icons::ANTIGRAVITY_MARK, None),
+        // ACP-registry agents ship no mark Godspeed bundles: the bot glyph.
+        HarnessId::Acp(_) => (crate::icons::BOT, None),
     }
 }
 
@@ -7626,7 +8437,25 @@ mod tests {
             name: name.into(),
             current,
             worktree_path: worktree.map(str::to_string),
+            worktree_ports: None,
+            worktree_sleeping: false,
         }
+    }
+
+    #[test]
+    fn ref_tags_show_worktree_ports_and_sleep() {
+        assert_eq!(ref_tag(&repo_ref("main", true, Some("/wt"))).as_deref(), Some("current"));
+        assert_eq!(ref_tag(&repo_ref("topic", false, None)), None);
+        let mut row = repo_ref("wt", false, Some("/wt"));
+        assert_eq!(ref_tag(&row).as_deref(), Some("worktree"));
+        row.worktree_ports = Some(zeron_proto::WorktreePorts {
+            base: 41000,
+            count: 2,
+            names: Default::default(),
+        });
+        assert_eq!(ref_tag(&row).as_deref(), Some("worktree :41000–41001"));
+        row.worktree_sleeping = true;
+        assert_eq!(ref_tag(&row).as_deref(), Some("sleeping :41000–41001"));
     }
 
     #[gpui::test]
@@ -7781,6 +8610,180 @@ mod tests {
             pickers.held_ref = None; // as the refs load does on landing
             assert_eq!(pickers.ref_label(), SharedString::from("trunk"));
             assert_eq!(pickers.checkout_label(), "Current checkout");
+        });
+    }
+
+    #[gpui::test]
+    fn device_picker_offers_to_add_the_project_to_other_devices(cx: &mut gpui::TestAppContext) {
+        let now = chrono::Utc::now();
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("mac".into());
+            state.devices = [("mac", true), ("vps", true), ("old", false)]
+                .into_iter()
+                .map(|(id, capable)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "name": id.to_uppercase(), "platform": "macos",
+                        "lastSeenAt": now,
+                        "capabilities": if capable {
+                            vec![zeron_proto::project_transfer::CAPABILITY]
+                        } else {
+                            Vec::new()
+                        },
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            state.apply_spaces(vec![Space {
+                id: "notes".into(),
+                device_id: "mac".into(),
+                path: "/mac/notes".into(),
+                name: None,
+                git_detected: true,
+                git_checked_at: None,
+                checkout_id: None,
+                repository_id: Some("commit:abc".into()),
+                created_at: now,
+            }]);
+            state.selected_space = Some("notes".into());
+            state
+        });
+        let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+        pickers.update(cx, |pickers, cx| {
+            let rows: Vec<(String, String, Option<String>)> = pickers
+                .device_rows(cx)
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.device_id,
+                        row.name,
+                        row.add.and_then(|target| target.disabled),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("mac".into(), "MAC".into(), None),
+                    (
+                        "old".into(),
+                        "Add to OLD…".into(),
+                        Some("Update Godspeed on OLD".into())
+                    ),
+                    ("vps".into(), "Add to VPS…".into(), None),
+                ]
+            );
+            // The checkout stays the selected row, never an Add row.
+            assert_eq!(pickers.selected_device_index(cx), 0);
+            // A disabled row does nothing.
+            let old = pickers.device_rows(cx).remove(1);
+            pickers.pick_device_row(old, cx);
+            assert_eq!(pickers.state.read(cx).add_to_device_request, None);
+            // An enabled one asks the shell for the dialog and keeps the canvas.
+            let vps = pickers.device_rows(cx).remove(2);
+            pickers.pick_device_row(vps, cx);
+            assert_eq!(
+                pickers.state.read(cx).add_to_device_request,
+                Some(("notes".into(), "vps".into()))
+            );
+            assert_eq!(
+                pickers.state.read(cx).selected_space.as_deref(),
+                Some("notes")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn project_round_trip_puts_the_canvas_checkout_back(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local".into());
+            state.apply_spaces(vec![git_space("a", "local"), git_space("b", "local")]);
+            state.selected_space = Some("a".into());
+            state
+        });
+        let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+        pickers.update(cx, |pickers, cx| {
+            pickers.pick_checkout(CheckoutKind::NewWorktree, cx);
+            pickers.config.branch = Some("main".into());
+        });
+        state.update(cx, |state, cx| state.select_space(Some("b".into()), cx));
+        cx.run_until_parked();
+        // The pick was a's: b starts in its own folder.
+        pickers.read_with(cx, |pickers, _| {
+            assert_eq!(pickers.config.checkout, CheckoutKind::Local);
+        });
+        state.update(cx, |state, cx| state.select_space(Some("a".into()), cx));
+        cx.run_until_parked();
+        pickers.read_with(cx, |pickers, _| {
+            assert_eq!(pickers.config.checkout, CheckoutKind::NewWorktree);
+            assert_eq!(pickers.checkout_label(), "New worktree");
+            // a's refs reload on the way back; the ref pick starts over.
+            assert_eq!(pickers.config.branch, None);
+        });
+    }
+
+    #[gpui::test]
+    fn canvas_reopens_with_its_checkout_after_another_projects_chat(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local".into());
+            state.apply_spaces(vec![git_space("a", "local"), git_space("b", "local")]);
+            state.apply_chats(vec![
+                serde_json::from_value(serde_json::json!({
+                    "id":"in-b", "deviceId":"local", "spaceId":"b", "archived":false,
+                    "createdAt":"2026-09-01T00:00:00Z",
+                }))
+                .unwrap(),
+            ]);
+            state.selected_space = Some("a".into());
+            state
+        });
+        let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+        pickers.update(cx, |pickers, cx| {
+            pickers.pick_checkout(CheckoutKind::NewWorktree, cx);
+        });
+        state.update(cx, |state, cx| state.select_chat(Some("in-b".into()), cx));
+        cx.run_until_parked();
+        // New session: the canvas target comes back, and its checkout with it.
+        state.update(cx, |state, cx| state.select_chat(None, cx));
+        cx.run_until_parked();
+        pickers.read_with(cx, |pickers, cx| {
+            assert_eq!(pickers.state.read(cx).selected_space.as_deref(), Some("a"));
+            assert_eq!(pickers.config.checkout, CheckoutKind::NewWorktree);
+        });
+    }
+
+    #[gpui::test]
+    fn a_project_that_lost_git_never_gets_a_worktree_back(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(|_| {
+            let mut state = AppState::new();
+            state.local_device_id = Some("local".into());
+            state.apply_spaces(vec![git_space("a", "local"), git_space("b", "local")]);
+            state.selected_space = Some("a".into());
+            state
+        });
+        let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
+        pickers.update(cx, |pickers, cx| {
+            pickers.pick_checkout(CheckoutKind::NewWorktree, cx);
+        });
+        state.update(cx, |state, cx| state.select_space(Some("b".into()), cx));
+        cx.run_until_parked();
+        state.update(cx, |state, _| {
+            state.apply_spaces(vec![
+                Space {
+                    git_detected: false,
+                    ..git_space("a", "local")
+                },
+                git_space("b", "local"),
+            ]);
+        });
+        state.update(cx, |state, cx| state.select_space(Some("a".into()), cx));
+        cx.run_until_parked();
+        // No checkout chip shows without git: a kept "New worktree" would ask
+        // for a worktree the user can neither see nor change.
+        pickers.read_with(cx, |pickers, _| {
+            assert_eq!(pickers.config.checkout, CheckoutKind::Local);
         });
     }
 
@@ -8773,6 +9776,7 @@ mod tests {
 
     fn descriptor(id: HarnessId, name: &str) -> HarnessDescriptor {
         HarnessDescriptor {
+            instances: Vec::new(),
             id,
             name: name.into(),
             installed: true,
@@ -9227,6 +10231,74 @@ mod tests {
     }
 
     #[gpui::test]
+    fn effort_shortcuts_step_the_ladder_and_hold_at_its_ends(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+        });
+        let handle = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Pickers::new(state, cx)
+        });
+        handle
+            .update(cx, |picker, _, cx| {
+                let mut model = bare_model("model", "Model");
+                model.reasoning_levels = vec![
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High,
+                ];
+                let mut opus = bare_model("claude-opus-5", "Claude Opus 5");
+                opus.options = vec![ModelOption {
+                    id: "effort".into(),
+                    label: "Effort".into(),
+                    default_choice: "medium".into(),
+                    choices: [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+                        .iter()
+                        .map(|(id, label)| ModelOptionChoice {
+                            id: (*id).into(),
+                            label: (*label).into(),
+                        })
+                        .collect(),
+                }];
+                picker.config.harness = Some(HarnessId::Codex);
+                picker.harnesses = Loadable::Ready(vec![
+                    descriptor(HarnessId::Codex, "Codex"),
+                    descriptor(HarnessId::Cursor, "Cursor"),
+                ]);
+                picker
+                    .models
+                    .insert(HarnessId::Codex, Loadable::Ready(vec![model]));
+                picker
+                    .models
+                    .insert(HarnessId::Cursor, Loadable::Ready(vec![opus]));
+
+                picker.pick_reasoning(ReasoningLevel::Low, cx);
+                picker.step_effort(1, cx);
+                assert_eq!(picker.effective_reasoning(cx), Some(ReasoningLevel::Medium));
+                picker.step_effort(1, cx);
+                picker.step_effort(1, cx);
+                assert_eq!(picker.effective_reasoning(cx), Some(ReasoningLevel::High));
+                picker.step_effort(-1, cx);
+                picker.step_effort(-1, cx);
+                picker.step_effort(-1, cx);
+                assert_eq!(picker.effective_reasoning(cx), Some(ReasoningLevel::Low));
+
+                // Cursor carries its effort as a model option.
+                picker.config.harness = Some(HarnessId::Cursor);
+                picker.pick_model("claude-opus-5".into(), cx);
+                picker.step_effort(1, cx);
+                assert_eq!(picker.resolved(cx).model_options["effort"], "high");
+                picker.step_effort(1, cx);
+                assert_eq!(picker.resolved(cx).model_options["effort"], "high");
+                picker.step_effort(-1, cx);
+                assert!(!picker.explicit_options(cx).contains_key("effort"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn switching_provider_restores_its_last_model_and_effort(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
@@ -9445,6 +10517,100 @@ mod tests {
                 vec!["star-a", "star-b", "plain-a", "plain-b"]
             );
         }
+    }
+
+    #[test]
+    fn instances_group_under_their_provider_after_its_default_rows() {
+        let mut claude = descriptor(HarnessId::ClaudeCode, "Claude Code");
+        claude.instances = vec![
+            zeron_proto::ProviderInstanceSummary {
+                id: "work".into(),
+                name: "Work".into(),
+                default_model: Some("sonnet".into()),
+                custom_models: vec!["gateway/opus".into()],
+                account: None,
+            },
+            zeron_proto::ProviderInstanceSummary {
+                id: "personal".into(),
+                name: "Personal".into(),
+                default_model: None,
+                custom_models: vec![],
+                account: None,
+            },
+        ];
+        let descriptors = vec![claude.clone(), descriptor(HarnessId::Codex, "Codex")];
+        assert_eq!(
+            instance_groups(&claude),
+            vec![
+                (None, "Claude Code".to_string()),
+                (Some("work".to_string()), "Claude Code · Work".to_string()),
+                (Some("personal".to_string()), "Claude Code · Personal".to_string()),
+            ]
+        );
+        let base = vec![bare_model("opus", "Opus"), bare_model("sonnet", "Sonnet")];
+        let work = zeron_harness::instance::instance_models(
+            base.clone(),
+            Some("sonnet"),
+            &["gateway/opus".to_string()],
+        );
+        let personal = base.clone();
+        let codex = vec![bare_model("gpt", "GPT")];
+        let mut rows = scoped_model_rows(
+            "",
+            ModelRail::Harness,
+            Some(HarnessId::ClaudeCode),
+            &descriptors,
+            |harness| match harness {
+                HarnessId::ClaudeCode => Some(base.as_slice()),
+                HarnessId::Codex => Some(codex.as_slice()),
+                _ => None,
+            },
+            |_, _| false,
+        );
+        rows.extend(instance_model_rows(
+            "",
+            ModelRail::Harness,
+            Some(HarnessId::ClaudeCode),
+            &descriptors,
+            |harness, instance| match (harness, instance) {
+                (HarnessId::ClaudeCode, "work") => Some(work.as_slice()),
+                (HarnessId::ClaudeCode, "personal") => Some(personal.as_slice()),
+                _ => None,
+            },
+            |_, _| false,
+        ));
+        let listed: Vec<(Option<&str>, &str, &str)> = rows
+            .iter()
+            .map(|row| (row.instance.as_deref(), row.harness_name.as_ref(), row.model.id.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (None, "Claude Code", "opus"),
+                (None, "Claude Code", "sonnet"),
+                (Some("work"), "Claude Code · Work", "sonnet"),
+                (Some("work"), "Claude Code · Work", "opus"),
+                (Some("work"), "Claude Code · Work", "gateway/opus"),
+                (Some("personal"), "Claude Code · Personal", "opus"),
+                (Some("personal"), "Claude Code · Personal", "sonnet"),
+            ]
+        );
+        mark_ambiguous(&mut rows);
+        assert!(rows.iter().all(|row| !row.ambiguous), "instances never collide");
+        // A search finds an instance's custom model; other providers stay out.
+        let found = instance_model_rows(
+            "gateway",
+            ModelRail::Harness,
+            Some(HarnessId::ClaudeCode),
+            &descriptors,
+            |harness, instance| match (harness, instance) {
+                (HarnessId::ClaudeCode, "work") => Some(work.as_slice()),
+                _ => None,
+            },
+            |_, _| false,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].instance.as_deref(), Some("work"));
     }
 
     #[test]
@@ -9918,6 +11084,102 @@ mod tests {
     }
 
     #[test]
+    fn pasted_paths_lose_quotes_and_shell_escapes() {
+        let clean = |text| clean_typed_path(text, false);
+        assert_eq!(clean("  /Users/ana/code \n"), "/Users/ana/code");
+        assert_eq!(clean("'/Users/ana/My Code'"), "/Users/ana/My Code");
+        assert_eq!(clean("\"~/My Code\""), "~/My Code");
+        // A folder dragged into a terminal.
+        assert_eq!(
+            clean(r"/Users/ana/My\ Code\ \(old\)"),
+            "/Users/ana/My Code (old)"
+        );
+        // Mismatched quotes are part of the name.
+        assert_eq!(clean("'/tmp/x\""), "'/tmp/x\"");
+        // Windows backslashes are separators, drive-rooted or relative.
+        assert_eq!(clean(r"D:\Random\zeron"), r"D:\Random\zeron");
+        assert_eq!(clean_typed_path(r"'..\site'", true), r"..\site");
+        assert_eq!(clean_typed_path(r"~\code", true), r"~\code");
+    }
+
+    #[test]
+    fn typed_paths_resolve_dots_home_and_the_open_folder() {
+        let (base, home) = (Some("/home/wing/code"), Some("/home/wing"));
+        let resolve = |text| resolve_typed_path(text, base, home, false);
+        assert_eq!(resolve("/srv//data/"), Some("/srv/data".into()));
+        assert_eq!(resolve("~/code/../notes"), Some("/home/wing/notes".into()));
+        assert_eq!(resolve("~"), Some("/home/wing".into()));
+        // Relative to the open folder, like a shell's cd.
+        assert_eq!(
+            resolve("zeron/src"),
+            Some("/home/wing/code/zeron/src".into())
+        );
+        assert_eq!(resolve("../site"), Some("/home/wing/site".into()));
+        assert_eq!(resolve("./"), Some("/home/wing/code".into()));
+        // `..` stops at the root.
+        assert_eq!(resolve("/../../etc"), Some("/etc".into()));
+        assert_eq!(resolve("/"), Some("/".into()));
+        assert_eq!(resolve("  "), None);
+        // `~` needs the device's home, a relative path an open folder.
+        assert_eq!(resolve_typed_path("~/code", base, None, false), None);
+        assert_eq!(resolve_typed_path("code", None, home, false), None);
+        assert_eq!(
+            resolve_typed_path("/srv/data", None, None, false),
+            Some("/srv/data".into())
+        );
+        // A backslash in a POSIX name, as the field writes it, survives.
+        let written = escape_typed_path(r"/home/wing/a\b/", false);
+        assert_eq!(written, r"/home/wing/a\\b/");
+        assert_eq!(resolve(written.as_str()), Some(r"/home/wing/a\b".into()));
+    }
+
+    #[test]
+    fn typed_windows_paths_resolve_on_any_client() {
+        let (base, home) = (Some(r"C:\Users\Ana\code"), Some(r"C:\Users\Ana"));
+        let resolve = |text| resolve_typed_path(text, base, home, false);
+        // Rooted on the open folder's drive, or at a named drive's root.
+        assert_eq!(resolve(r"\Projects"), Some(r"C:\Projects".into()));
+        assert_eq!(resolve("/Projects"), Some(r"C:\Projects".into()));
+        assert_eq!(resolve("D:work"), Some(r"D:\work".into()));
+        // `/` reads as `\`, so a forward-slash share stays a share.
+        assert_eq!(
+            resolve("//nas/projects/app"),
+            Some(r"\\nas\projects\app".into())
+        );
+        assert_eq!(escape_typed_path(r"C:\a", false), r"C:\a");
+        // A Windows device before anything listed: rooted paths wait for it.
+        assert_eq!(resolve_typed_path("/code", None, None, true), None);
+        assert_eq!(resolve(r"D:\Random\..\zeron\"), Some(r"D:\zeron".into()));
+        assert_eq!(
+            resolve("D:/Random/./zeron"),
+            Some(r"D:\Random\zeron".into())
+        );
+        assert_eq!(resolve(r"~\notes"), Some(r"C:\Users\Ana\notes".into()));
+        assert_eq!(resolve(r"..\site"), Some(r"C:\Users\Ana\site".into()));
+        assert_eq!(resolve(r"C:\.."), Some(r"C:\".into()));
+        assert_eq!(
+            resolve(r"\\server\share\team\..\repo"),
+            Some(r"\\server\share\repo".into())
+        );
+        // Verbatim paths are taken as they are.
+        assert_eq!(normalize_browser_path(r"\\?\D:\a\..\b"), r"\\?\D:\a\..\b");
+    }
+
+    #[test]
+    fn typed_paths_split_at_the_name_being_typed() {
+        let split = |text| split_typed_leaf(text, false);
+        assert_eq!(split("/home/wing/co"), ("/home/wing/", "co"));
+        assert_eq!(split("~/"), ("~/", ""));
+        assert_eq!(split("code"), ("", "code"));
+        assert_eq!(split(r"D:\Random\ze"), (r"D:\Random\", "ze"));
+        assert_eq!(split("D:/Random/ze"), ("D:/Random/", "ze"));
+        // A backslash is part of a POSIX name, a separator on Windows.
+        assert_eq!(split(r"/tmp/a\b"), ("/tmp/", r"a\b"));
+        assert_eq!(split_typed_leaf(r"code\ze", true), (r"code\", "ze"));
+        assert_eq!(split_typed_leaf(r"~\co", true), (r"~\", "co"));
+    }
+
+    #[test]
     fn browser_navigation_reducer() {
         let listing = FolderListing {
             path: "/home/w".into(),
@@ -9991,18 +11253,19 @@ mod tests {
     #[test]
     fn default_reasoning_prefers_high_then_medium() {
         use ReasoningLevel::*;
+        let full = [Low, Medium, High, XHigh, Max, Ultracode, Ultrathink];
         // Recommended default is High (user-corrected), even on full ladders.
-        assert_eq!(
-            default_reasoning(&[Low, Medium, High, XHigh, Max, Ultracode, Ultrathink]),
-            Some(High)
-        );
-        assert_eq!(default_reasoning(&[Low, Medium, High, Max]), Some(High));
+        assert_eq!(default_reasoning(Some("claude-sonnet-5"), &full), Some(High));
+        assert_eq!(default_reasoning(None, &[Low, Medium, High, Max]), Some(High));
+        // Claude models whose own default is Medium start there.
+        assert_eq!(default_reasoning(Some("claude-opus-5-5"), &full), Some(Medium));
+        assert_eq!(default_reasoning(Some("claude-fable-5-1"), &full), Some(Medium));
         // No High: Medium.
-        assert_eq!(default_reasoning(&[Minimal, Low, Medium]), Some(Medium));
+        assert_eq!(default_reasoning(None, &[Minimal, Low, Medium]), Some(Medium));
         // Neither offered: first entry.
-        assert_eq!(default_reasoning(&[Minimal, Low]), Some(Minimal));
+        assert_eq!(default_reasoning(None, &[Minimal, Low]), Some(Minimal));
         // Ladder-less model (Haiku): no reasoning at all.
-        assert_eq!(default_reasoning(&[]), None);
+        assert_eq!(default_reasoning(Some("claude-haiku-4-5"), &[]), None);
     }
 
     #[test]
@@ -10010,17 +11273,22 @@ mod tests {
         use ReasoningLevel::*;
         let ladder = [Low, Medium, High, Max];
         // A pick the ladder offers survives.
-        assert_eq!(clamp_reasoning(Some(Max), &ladder), Some(Max));
+        assert_eq!(clamp_reasoning(Some(Max), None, &ladder), Some(Max));
         // A remembered level the new model doesn't offer heals to its default.
-        assert_eq!(clamp_reasoning(Some(XHigh), &ladder), Some(High));
+        assert_eq!(clamp_reasoning(Some(XHigh), None, &ladder), Some(High));
         // No pick at all resolves to the concrete default too.
-        assert_eq!(clamp_reasoning(None, &ladder), Some(High));
-        assert_eq!(clamp_reasoning(Some(High), &[]), None);
+        assert_eq!(clamp_reasoning(None, None, &ladder), Some(High));
+        assert_eq!(clamp_reasoning(Some(High), None, &[]), None);
+        // An explicit High on Opus 5.5 stays High; only the default moved.
+        let opus = Some("claude-opus-5-5");
+        assert_eq!(clamp_reasoning(Some(High), opus, &ladder), Some(High));
+        assert_eq!(clamp_reasoning(None, opus, &ladder), Some(Medium));
     }
 
     #[test]
     fn mock_harness_hidden_unless_alone() {
         let descriptor = |id: HarnessId, name: &str| HarnessDescriptor {
+            instances: Vec::new(),
             id,
             name: name.into(),
             supports_steering: true,
@@ -10048,6 +11316,7 @@ mod tests {
     #[test]
     fn offered_harnesses_follow_the_catalog_enabled_flags() {
         let descriptor = |id: HarnessId, name: &str, enabled: Option<bool>| HarnessDescriptor {
+            instances: Vec::new(),
             id,
             name: name.into(),
             supports_steering: true,
@@ -10101,6 +11370,7 @@ mod tests {
     fn offered_harnesses_require_an_installed_cli() {
         let descriptor =
             |id: HarnessId, name: &str, enabled: Option<bool>, installed: bool| HarnessDescriptor {
+                instances: Vec::new(),
                 id,
                 name: name.into(),
                 supports_steering: true,
@@ -10162,5 +11432,18 @@ impl Pickers {
         ])).unwrap()));
         self.catalog_rev += 1;
         cx.notify();
+    }
+}
+
+/// The demo recording opens a picker as a click on its chip would.
+#[cfg(feature = "demo-fixture")]
+impl Pickers {
+    pub(crate) fn fixture_toggle(
+        &mut self,
+        kind: PickerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle(kind, window, cx);
     }
 }

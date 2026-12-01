@@ -18,6 +18,15 @@ pub mod capabilities {
     /// The host creates a projectless chat's scratch folder
     /// (`crate::projectless`) when it runs; older hosts only know `~`.
     pub const PROJECTLESS_SCRATCH_V1: &str = "projectless-scratch-v1";
+    /// The engine can sign in to a sync edge. Advertised only when one is
+    /// configured, so a local-only install never offers sync.
+    pub const WORKSPACE_SYNC_V1: &str = "workspace-sync-v1";
+    /// The host accepts `SidebarSectionChange::Move` and orders sections by
+    /// their placed key; older hosts reject the action outright.
+    pub const SIDEBAR_SECTION_ORDER_V1: &str = "sidebar-section-order-v1";
+    /// The host honours [`crate::FRESH_SESSION_OPTION`] on a Run; older hosts
+    /// would resume the old provider session.
+    pub const FRESH_SESSION_V1: &str = "fresh-session-v1";
 
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
@@ -28,7 +37,10 @@ pub mod capabilities {
         MESSAGE_QUEUE_EDIT_LEASE_V1,
         HARNESS_UPDATES_V1,
         PROJECTLESS_SCRATCH_V1,
+        SIDEBAR_SECTION_ORDER_V1,
+        FRESH_SESSION_V1,
         crate::voice::remote::CAPABILITY,
+        crate::project_transfer::CAPABILITY,
     ];
 
     pub fn current() -> Vec<String> {
@@ -110,7 +122,9 @@ mod tests {
                     "message-queue-edit-lease-v1",
                     "harness-updates-v1",
                     "projectless-scratch-v1",
-                    "voice-client-media-v1"
+                    "sidebar-section-order-v1",
+                    "voice-client-media-v1",
+                    "project-transfer-v1"
                 ],
             })
         );

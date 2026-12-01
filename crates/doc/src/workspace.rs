@@ -733,6 +733,31 @@ pub(crate) struct RawChat {
     room_gen: Option<u32>,
     #[serde(default)]
     parent_chat_id: Option<String>,
+    /// LENIENT for the same reason as `config`: a newer peer's recovery
+    /// mode costs the limit marker, not the row.
+    #[serde(default, deserialize_with = "lenient_chat_limit")]
+    limit: Option<zeron_proto::ChatLimit>,
+    /// LENIENT: a lifecycle this build cannot read shows the row as active.
+    #[serde(default, deserialize_with = "lenient_chat_lifecycle")]
+    lifecycle: zeron_proto::ChatLifecycle,
+}
+
+fn lenient_chat_lifecycle<'de, D>(deserializer: D) -> Result<zeron_proto::ChatLifecycle, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
+}
+
+fn lenient_chat_limit<'de, D>(deserializer: D) -> Result<Option<zeron_proto::ChatLimit>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 /// Decode a chat row's `config` leniently: unknown enum values (a newer
@@ -774,6 +799,8 @@ impl From<RawChat> for Chat {
             last_seen_at: raw.last_seen_at.map(dt),
             room_gen: raw.room_gen,
             parent_chat_id: raw.parent_chat_id,
+            limit: raw.limit,
+            lifecycle: raw.lifecycle,
         }
     }
 }
@@ -877,6 +904,7 @@ mod tests {
             checkout_id: None,
             source_context: None,
             config: Some(ChatConfig {
+                instance: None,
                 harness: HarnessId::Mock,
                 model: Some("mock-1".into()),
                 reasoning: None,
@@ -890,6 +918,8 @@ mod tests {
             harness_session_id: None,
             harness_session_cwd: None,
             parent_chat_id: Some("parent-chat".into()),
+            limit: None,
+            lifecycle: Default::default(),
             space_id: None,
             last_seen_at: None,
             room_gen: None,
@@ -947,6 +977,7 @@ mod tests {
             serde_json::Value::String("1m".into()),
         );
         let config = ChatConfig {
+            instance: None,
             harness: HarnessId::ClaudeCode,
             model: Some("claude-fable-5".into()),
             reasoning: Some(zeron_proto::ReasoningLevel::XHigh),

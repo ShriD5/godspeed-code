@@ -160,6 +160,7 @@ impl Pickers {
     ) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
         let selected = self.effective_harness(cx) == Some(row.harness)
+            && self.effective_instance(cx) == row.instance
             && self
                 .selected_model(cx)
                 .is_some_and(|model| model.id == row.model.id);
@@ -176,7 +177,19 @@ impl Pickers {
             .as_deref()
             .map(str::trim)
             .filter(|d| row.ambiguous && !d.is_empty())
-            .map(|d| SharedString::from(d.to_owned()));
+            .map(|d| SharedString::from(d.to_owned()))
+            // A named instance's rows say which instance they run on.
+            .or_else(|| {
+                row.instance.as_ref().map(|_| {
+                    SharedString::from(
+                        row.harness_name
+                            .rsplit(" · ")
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+            });
         let hovered = self.active == ix;
         let details: SharedString = match row.model.description.as_deref() {
             Some(description) => format!(
@@ -521,6 +534,8 @@ impl Pickers {
                     .id("compact-model-back")
                     .role(gpui::Role::Button)
                     .aria_label("Back")
+                    .aria_keyshortcuts("Escape")
+                    .tooltip(|_, cx| cx.new(|_| PickerHint("Back · Esc".into())).into())
                     .flex_none()
                     .size(px(COMPACT_ROW_HEIGHT))
                     .rounded(px(popover::MENU_ITEM_RADIUS))
@@ -690,6 +705,17 @@ impl Pickers {
             }
         }
         crate::haptics::selection_step();
+    }
+
+    /// Move the effort `delta` stops along its ladder, holding at either end
+    /// (the effort shortcuts).
+    pub fn step_effort(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(effort) = self.compact_effort(cx) else {
+            return;
+        };
+        let last = effort.labels.len().saturating_sub(1);
+        let next = effort.selected.saturating_add_signed(delta).min(last);
+        self.pick_compact_effort(effort, next, cx);
     }
 
     pub(super) fn render_compact_menu(
@@ -1469,7 +1495,7 @@ mod tests {
     }
 }
 
-struct PickerHint(SharedString);
+pub(super) struct PickerHint(pub(super) SharedString);
 impl Render for PickerHint {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).for_popup();

@@ -1,4 +1,6 @@
 //! Native PR inspection and explicit comment submission.
+#[path = "pull_request_actions.rs"]
+mod actions;
 #[path = "pull_request_code.rs"]
 mod code;
 #[path = "pull_request_handoff.rs"]
@@ -24,6 +26,11 @@ use zeron_rpc::methods;
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = shell, no_json)]
 pub struct OpenPullRequest(pub String, pub Option<String>);
+
+/// Open a pull request's page in a Browser tab beside the conversation.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = shell, no_json)]
+pub struct OpenPullRequestInBrowser(pub String);
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = shell, no_json)]
@@ -100,25 +107,23 @@ pub(crate) fn pull_request_link(url: &str) -> Option<String> {
     ))
 }
 
-/// Whether pull requests open in Godspeed's own view, per Settings.
-pub(crate) fn opens_natively(cx: &App) -> bool {
-    settings::current(cx).pull_request_destination != PullRequestDestination::External
-}
-
 pub fn open(url: &str, window: &mut Window, cx: &mut App) {
     open_on_device(url, None, window, cx);
 }
 
+/// Open `url` where Settings sends pull requests.
 pub fn open_on_device(url: &str, device: Option<String>, window: &mut Window, cx: &mut App) {
     // The native view reads github.com through `gh`; pull requests on other
-    // hosts open in the browser.
+    // hosts open in the default browser.
     let on_github = url::Url::parse(url).is_ok_and(|url| url.host_str() == Some("github.com"));
-    if !on_github
-        || settings::current(cx).pull_request_destination == PullRequestDestination::External
-    {
-        cx.open_url(url);
-    } else {
-        window.dispatch_action(Box::new(OpenPullRequest(url.to_owned(), device)), cx);
+    match settings::current(cx).pull_request_destination {
+        PullRequestDestination::Native if on_github => {
+            window.dispatch_action(Box::new(OpenPullRequest(url.to_owned(), device)), cx);
+        }
+        PullRequestDestination::Browser => {
+            window.dispatch_action(Box::new(OpenPullRequestInBrowser(url.to_owned())), cx);
+        }
+        PullRequestDestination::Native | PullRequestDestination::External => cx.open_url(url),
     }
 }
 
@@ -467,6 +472,8 @@ pub struct PullRequestDetailPage {
     image_previous_focus: Option<gpui::FocusHandle>,
     /// The image that failed to load, offered in the browser instead.
     image_failed: Option<String>,
+    /// Review, merge and watch controls (`pull_request_actions.rs`).
+    actions: actions::ActionsState,
 }
 
 impl PullRequestDetailPage {
@@ -555,6 +562,7 @@ impl PullRequestDetailPage {
             image_cached: None,
             image_previous_focus: None,
             image_failed: None,
+            actions: actions::ActionsState::new(cx),
         };
         cx.on_release(|page: &mut Self, _| {
             crate::markdown::render::clear_selection_surface(&page.selection_prefix);
@@ -607,6 +615,7 @@ impl PullRequestDetailPage {
         }
         if let Some(snapshot) = cached.filter(|_| !stale) {
             page.fetched = Some(snapshot.fetched);
+            page.adopt_watch(&snapshot.detail);
             page.detail = Some(snapshot.detail);
             page.body = Some(snapshot.body);
             page.activity_bodies = snapshot.activity;
@@ -914,6 +923,7 @@ impl PullRequestDetailPage {
                         page.body = Some(snapshot.body.clone());
                         page.activity_bodies = snapshot.activity.clone();
                         page.detail = Some(snapshot.detail.clone());
+                        page.adopt_watch(&snapshot.detail);
                         page.cache.borrow_mut().put(page.target.clone(), page.url.clone(), snapshot);
                     }
                     Err(error) => page.error = Some(error),
@@ -1231,6 +1241,7 @@ fn rich_text(
     key: String,
     url: &str,
     theme: &Theme,
+    math: crate::markdown::math::MathStyle,
     window: &mut Window,
     owner: gpui::WeakEntity<PullRequestDetailPage>,
 ) -> AnyElement {
@@ -1249,6 +1260,7 @@ fn rich_text(
         link: None,
         workspace_root: None,
         code: None,
+        math,
         copy: Some(crate::markdown::render::CopyUi {
             handler: Rc::new(|_, code, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()))
@@ -1947,7 +1959,8 @@ impl Render for PullRequestDetailPage {
                         column = column
                             .child(assessment_card)
                             .child(checks.mt(px(CARD_GAP)))
-                            .child(self.handoff_card(detail, &theme, cx));
+                            .child(self.handoff_card(detail, &theme, cx))
+                            .child(self.actions_card(detail, &theme, cx));
                         let description = div()
                             .p(px(16.0))
                             .min_h(px(60.0))
@@ -1963,6 +1976,7 @@ impl Render for PullRequestDetailPage {
                                         format!("{}description", self.selection_prefix),
                                         &self.url,
                                         &theme,
+                                        crate::settings::math_style(cx),
                                         window,
                                         cx.weak_entity(),
                                     ))
@@ -2233,11 +2247,27 @@ impl Render for PullRequestDetailPage {
                                                         ),
                                                         &self.url,
                                                         &theme,
+                                                        crate::settings::math_style(cx),
                                                         window,
                                                         cx.weak_entity(),
                                                     ))
                                                 },
-                                            )),
+                                            ))
+                                            // Reply and resolve sit under a
+                                            // thread's last comment.
+                                            .children(
+                                                inline_thread(detail, index)
+                                                    .filter(|review| {
+                                                        review.comments.last().is_some_and(
+                                                            |last| last.id == comment.id,
+                                                        ) && !review.id.is_empty()
+                                                    })
+                                                    .map(|review| {
+                                                        self.thread_controls(
+                                                            review, index, &theme, cx,
+                                                        )
+                                                    }),
+                                            ),
                                     ),
                             );
                         }
@@ -3351,6 +3381,55 @@ mod tests {
         ] {
             assert_eq!(pull_request_link(link), None, "{link}");
         }
+    }
+
+    /// Badges and board rows open a pull request where Settings sends it:
+    /// Godspeed's view (github.com only), a Browser tab, or the default browser.
+    #[gpui::test]
+    fn pull_requests_open_where_settings_send_them(cx: &mut gpui::TestAppContext) {
+        let _settings = fixture::settings(cx, settings::UiSettings::default());
+        let native = Rc::new(RefCell::new(Vec::new()));
+        let browser = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let (native, browser) = (native.clone(), browser.clone());
+            cx.on_action(move |action: &OpenPullRequest, _| {
+                native
+                    .borrow_mut()
+                    .push((action.0.clone(), action.1.clone()));
+            })
+            .on_action(move |action: &OpenPullRequestInBrowser, _| {
+                browser.borrow_mut().push(action.0.clone());
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let open =
+            |cx: &mut gpui::VisualTestContext, destination: PullRequestDestination, url: &str| {
+                cx.update(|window, cx| {
+                    settings::update(settings::SavePolicy::Immediate, cx, |settings| {
+                        settings.pull_request_destination = destination;
+                    });
+                    open_on_device(url, Some("remote".into()), window, cx);
+                });
+            };
+        let github = "https://github.com/a/b/pull/1";
+        let elsewhere = "https://git.example.com/a/b/pull/2";
+        open(cx, PullRequestDestination::Native, github);
+        assert_eq!(
+            *native.borrow(),
+            [(github.to_owned(), Some("remote".to_owned()))]
+        );
+        assert_eq!(cx.opened_url(), None);
+        // The view reads github.com only; other hosts go to the browser.
+        open(cx, PullRequestDestination::Native, elsewhere);
+        assert_eq!(cx.opened_url().as_deref(), Some(elsewhere));
+        // A Browser tab can show any host.
+        open(cx, PullRequestDestination::Browser, github);
+        open(cx, PullRequestDestination::Browser, elsewhere);
+        assert_eq!(*browser.borrow(), [github, elsewhere]);
+        open(cx, PullRequestDestination::External, github);
+        assert_eq!(cx.opened_url().as_deref(), Some(github));
+        assert_eq!(native.borrow().len(), 1);
+        assert_eq!(browser.borrow().len(), 2);
     }
 
     #[gpui::test]

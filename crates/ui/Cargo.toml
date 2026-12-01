@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 voice-experimental = [] # Compatibility flag; native subscription voice uses Codex's packaged helper.
 project-palette-fixture = []
+# New project's typed path against a real engine, filmed in process.
+project-path-fixture = ["gpui_platform/test-support"]
 compact-picker-fixture = ["gpui_platform/test-support"]
 
 # Native captures explicitly present the freshly drawn scene, including when
@@ -17,6 +19,8 @@ windows-render-fixture = []
 appshots-fixture = ["gpui_platform/test-support"]
 pull-request-fixture = ["gpui_platform/test-support"]
 resource-profile = ["gpui/bench", "gpui_platform/test-support"]
+# README demo recording: renders its own window to PNG frames.
+demo-fixture = ["gpui_platform/test-support"]
 
 [[example]]
 name = "macos-resource-profile"
@@ -43,12 +47,44 @@ name = "tool-images-fixture"
 required-features = ["appshots-fixture"]
 
 [[example]]
+name = "subagent-fold-fixture"
+required-features = ["appshots-fixture", "resource-profile"]
+
+[[example]]
+name = "reply-images-fixture"
+required-features = ["appshots-fixture", "resource-profile"]
+
+[[example]]
 name = "pull-request-fixture"
 required-features = ["pull-request-fixture"]
 
 [[example]]
+name = "pull-request-destination-fixture"
+required-features = ["pull-request-fixture", "browser-fixture"]
+
+[[example]]
+name = "browser-annotation-fixture"
+required-features = ["appshots-fixture"]
+
+[[example]]
 name = "new-project-fixture"
 required-features = ["project-palette-fixture"]
+
+[[example]]
+name = "new-project-path-fixture"
+required-features = ["project-path-fixture"]
+
+[[example]]
+name = "rail-fixture"
+required-features = ["appshots-fixture"]
+
+[[example]]
+name = "message-captions-fixture"
+required-features = ["appshots-fixture"]
+
+[[example]]
+name = "message-markdown-fixture"
+required-features = ["appshots-fixture"]
 
 [[example]]
 name = "sidebar-fixture"
@@ -57,6 +93,10 @@ required-features = ["project-palette-fixture"]
 [[example]]
 name = "compact-picker-fixture"
 required-features = ["compact-picker-fixture"]
+
+[[example]]
+name = "demo-fixture"
+required-features = ["demo-fixture"]
 
 [dependencies]
 zeron-voice-media.workspace = true
@@ -72,6 +112,7 @@ zeron-engine.workspace = true
 zeron-harness.workspace = true
 zeron-rpc.workspace = true
 zeron-update.workspace = true
+zeron-remote.workspace = true
 zeron-syntax.workspace = true
 zeron-theme.workspace = true
 zeron-visual.workspace = true
@@ -89,11 +130,15 @@ serde.workspace = true
 serde_json.workspace = true
 pulldown-cmark.workspace = true
 zeron-markdown.workspace = true
+zatex = { workspace = true, features = ["bundled"] }
 html5ever = "0.39"
 alacritty_terminal.workspace = true
 base64 = "0.22"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 usvg = "0.46"
+# Receipt "Copy as image" rasterizer; same version and features gpui already
+# builds, so it adds no crates.
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
@@ -101,13 +146,16 @@ fontdb.workspace = true
 ttf-parser.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+# Zoomie schedules: show times in the schedule's IANA zone (the engine
+# already builds this version).
+chrono-tz = "0.10"
 anyhow.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 roxmltree = "0.21.1"
 png = "0.18"
 thiserror.workspace = true
-rust-embed = "=8.7.2"
+rust-embed = "=8.13.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
@@ -116,8 +164,9 @@ wry = { version = "0.56", default-features = false, features = ["os-webview"] }
 raw-window-handle = "0.6"
 objc2 = "0.6"
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSHapticFeedback", "NSBitmapImageRep", "NSImage", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSDockTile", "NSHapticFeedback", "NSBitmapImageRep", "NSImage", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGEvent", "CGEventTypes"] }
 objc2-web-kit = { version = "0.3.2", features = ["WKWebView", "WKNavigationDelegate", "WKNavigationAction", "WKSnapshotConfiguration"] }
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["elcapitan", "highsierra", "link"] }

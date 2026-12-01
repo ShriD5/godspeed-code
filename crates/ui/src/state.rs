@@ -27,12 +27,14 @@ use gpui::{App, Context, Entity, Task};
 use gpui_tokio::Tokio;
 use serde::de::DeserializeOwned;
 
+use crate::citations::Citation;
 use crate::comments::ReviewComment;
 use zeron_doc::{SessionMessageEntry, TranscriptDesync, TranscriptFrame};
 use zeron_engine::{Engine, EngineConfig, EngineRuntime, InstanceLock, rpc::AuthRpc};
 use zeron_proto::{
-    AuthState, ChangeRequestSummary, Chat, ChatIndicator, CheckoutChangeRequestStatus, Device,
-    EngineInfo, HarnessId, Session, SidebarPreferencesState, Space, WorkspaceScope,
+    AuthState, ChangeRequestSummary, Chat, ChatIndicator, ChatLifecycle,
+    CheckoutChangeRequestStatus, Device, EngineInfo, HarnessId, LifecycleState, Session,
+    SidebarPreferencesState, Space, WorkspaceScope,
 };
 use zeron_rpc::{RpcClient, RpcError, RpcReply, RpcService, connect_ws, memory_client, methods};
 
@@ -298,14 +300,26 @@ impl EngineHandle {
     /// Must run on the tokio runtime (`Tokio::spawn`): both transports spawn
     /// tokio tasks.
     pub async fn bootstrap(config: EngineBootConfig) -> anyhow::Result<EngineHandle> {
+        Self::bootstrap_with(config, None).await
+    }
+
+    /// [`Self::bootstrap`], optionally serving IPC on a listener the caller
+    /// already bound to `config.ipc_port`. Owning the port rules out a daemon
+    /// on it, so there is nothing to probe; tests use this to hold their port
+    /// from the start instead of releasing a "free" one for anyone to take.
+    async fn bootstrap_with(
+        config: EngineBootConfig,
+        ipc_listener: Option<tokio::net::TcpListener>,
+    ) -> anyhow::Result<EngineHandle> {
         // Invariant: at most one bootstrap in this process runs probe+embed at
         // a time. The winner binds the deferred IPC listener before releasing
         // the gate, so a concurrent viewport's probe finds it and attaches as
         // Remote instead of racing it for the data dir.
         static BOOTSTRAP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _gate = BOOTSTRAP_GATE.lock().await;
+        let probe_daemon = ipc_listener.is_none();
 
-        if let Some(handle) = Self::attach_to_daemon(config.ipc_port).await {
+        if probe_daemon && let Some(handle) = Self::attach_to_daemon(config.ipc_port).await {
             return Ok(handle);
         }
 
@@ -335,7 +349,9 @@ impl EngineHandle {
                         return Err(err.into());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    if let Some(handle) = Self::attach_to_daemon(engine_config.ipc_port).await {
+                    if probe_daemon
+                        && let Some(handle) = Self::attach_to_daemon(engine_config.ipc_port).await
+                    {
                         return Ok(handle);
                     }
                 }
@@ -366,8 +382,14 @@ impl EngineHandle {
         //
         // Best-effort — losing the bind race with another engine costs other
         // viewports, not this one.
-        let ipc_task = match zeron_engine::serve_ipc(engine_config.ipc_port, service.clone()).await
-        {
+        let served = match ipc_listener {
+            Some(listener) => Ok(tokio::spawn(zeron_rpc::serve_ws_listener(
+                listener,
+                service.clone(),
+            ))),
+            None => zeron_engine::serve_ipc(engine_config.ipc_port, service.clone()).await,
+        };
+        let ipc_task = match served {
             Ok(task) => Some(task),
             Err(err) => {
                 tracing::warn!(
@@ -422,6 +444,14 @@ impl EngineHandle {
                     if let Some(port) = served_ipc_port {
                         engine_runtime.core().sessions.set_ipc_port(port);
                     }
+                    // The anonymous daily usage ping (docs/PRIVACY.md); never
+                    // from unit tests.
+                    #[cfg(not(test))]
+                    engine_runtime.start_telemetry(&engine_config.edge_url, true);
+                    // One jobserver shared by the agents and terminals this
+                    // engine starts (Settings → General → Builds).
+                    #[cfg(not(test))]
+                    engine_runtime.start_build_slots();
                     *runtime_for_boot.lock().await = Some(engine_runtime);
                     if service_for_boot.set(service).is_err() {
                         state_tx.send_replace(DeferredEngineState::Failed(
@@ -764,6 +794,8 @@ pub struct AppState {
     /// Fixed data boundary of the attached engine. Authentication may change
     /// in place, but changing this scope requires assembling a new runtime.
     pub workspace_scope: Option<WorkspaceScope>,
+    /// Whether the attached engine has a sync edge configured.
+    pub sync_available: bool,
     /// Auth stream value; `None` until the engine reports one (M4).
     pub auth: Option<AuthState>,
     pub devices: Vec<Device>,
@@ -782,10 +814,19 @@ pub struct AppState {
     pub(crate) connectivity_observed: bool,
     /// Sorted (see [`sort_spaces`]).
     pub spaces: Vec<Space>,
+    /// Conductors (`WatchConductors`), oldest first, archived included.
+    pub conductors: Vec<zeron_proto::Conductor>,
     /// Sorted (see [`sort_chats`]); includes archived rows — views filter.
     pub chats: Vec<Chat>,
     /// Fork RPC may arrive ahead of its registry row on a remote device.
     pending_side_chat: Option<Chat>,
+    /// Ignored files still owed to projects just added to another device,
+    /// by space id ([`crate::add_to_device`]). Their composers hold sends.
+    pub project_relays: HashMap<String, crate::add_to_device::ProjectRelay>,
+    /// "Add to <device>…" picked outside the shell (the composer's device
+    /// picker): `(space id, device id)`, taken by the shell, which opens
+    /// the dialog.
+    pub add_to_device_request: Option<(String, String)>,
     /// `pending_side_chat` was started by hand and nothing has minted it:
     /// no registry row, no doc, until its first send.
     unsaved_side_chat: bool,
@@ -812,6 +853,9 @@ pub struct AppState {
     /// canvas always reopens where the user left it.
     pub(crate) canvas_target: Option<CanvasTarget>,
     pub selected_chat: Option<String>,
+    /// The open chat the user marked unread: looking at it must not mark it
+    /// read again until they leave it or pick it anew.
+    kept_unread: Option<String>,
     /// Boot auto-select happened (or a manual selection superseded it).
     pub auto_selected: bool,
     /// First chats / spaces watch frame has landed — device-local state that
@@ -856,6 +900,10 @@ pub struct AppState {
     transfers: HashMap<String, (u64, u64)>,
     /// Written by the changes pane, read by the composer.
     review_comments: HashMap<String, Vec<ReviewComment>>,
+    /// Passages quoted from the transcript, folded into the next prompt.
+    citations: HashMap<String, Vec<Citation>>,
+    /// The transcript asked the composer to take the keyboard (an Ask click).
+    composer_focus: bool,
     /// File surfaces whose editor-backed comments currently cite a buffer
     /// revision that has not reached disk yet. A chat remains blocked until
     /// every surface waiting on a workspace write has finished or cancelled.
@@ -866,6 +914,8 @@ pub struct AppState {
     /// Device-local agent CLI update lifecycle. Unlike `ListHarnesses`, this
     /// standing stream may be backed by subprocess and network probes.
     pub harness_updates: Vec<zeron_proto::HarnessUpdateStatus>,
+    /// The engine's "Needs you" queue (`WatchAttention`).
+    pub attention: zeron_proto::attention::AttentionSnapshot,
     /// Data directory (`ui-settings.json`, `composer-defaults.json`); set at
     /// bootstrap so child views can persist small preference files.
     pub data_dir: Option<PathBuf>,
@@ -876,6 +926,9 @@ pub struct AppState {
     transcript_task: Option<Task<()>>,
     change_requests: ChangeRequestClientState,
     change_request_tasks: HashMap<ChangeRequestWatchKey, Task<()>>,
+    /// This device's pull request watches (chat rows mark watched PRs).
+    pull_request_watches: Vec<zeron_proto::pull_request_actions::PullRequestWatch>,
+    pull_request_watch_task: Option<Task<()>>,
     queue_task: Option<Task<()>>,
     change_requests_visible: bool,
     /// SUBAGENT transcripts keyed by subagent doc id (the right pane's
@@ -939,6 +992,7 @@ impl AppState {
         Self {
             connection: ConnectionStatus::Connecting,
             workspace_scope: None,
+            sync_available: false,
             auth: None,
             devices: Vec::new(),
             device_presentation: None,
@@ -946,8 +1000,11 @@ impl AppState {
             connectivity: zeron_proto::Connectivity::default(),
             connectivity_observed: false,
             spaces: Vec::new(),
+            conductors: Vec::new(),
             chats: Vec::new(),
             pending_side_chat: None,
+            project_relays: HashMap::new(),
+            add_to_device_request: None,
             unsaved_side_chat: false,
             sessions: Vec::new(),
             sidebar_preferences: SidebarPreferencesState::default(),
@@ -957,6 +1014,7 @@ impl AppState {
             selected_device: None,
             canvas_target: None,
             selected_chat: None,
+            kept_unread: None,
             transcript: Vec::new(),
             queue: Vec::new(),
             context_usage: None,
@@ -971,9 +1029,12 @@ impl AppState {
             upload_progress: None,
             transfers: HashMap::new(),
             review_comments: HashMap::new(),
+            citations: HashMap::new(),
+            composer_focus: false,
             review_comment_flushes: HashMap::new(),
             local_device_id: None,
             harness_updates: Vec::new(),
+            attention: Default::default(),
             data_dir: None,
             clock: ClockTransitions::default(),
             engine: None,
@@ -981,6 +1042,8 @@ impl AppState {
             transcript_task: None,
             change_requests: ChangeRequestClientState::default(),
             change_request_tasks: HashMap::new(),
+            pull_request_watches: Vec::new(),
+            pull_request_watch_task: None,
             queue_task: None,
             change_requests_visible: true,
             sub_transcripts: HashMap::new(),
@@ -1129,6 +1192,63 @@ impl AppState {
         self.review_comments.remove(key);
     }
 
+    pub fn citations(&self, key: &str) -> &[Citation] {
+        self.citations
+            .get(key)
+            .map(|citations| citations.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Stage a quote on `key`. An empty quote is ignored. A quote already
+    /// staged is left as it is. Either way the composer is asked to focus,
+    /// because the click meant "reply to this".
+    pub fn stage_citation(&mut self, key: &str, citation: Citation) -> bool {
+        if citation.quote.is_empty() {
+            return false;
+        }
+        let list = self.citations.entry(key.to_string()).or_default();
+        if !list.iter().any(|existing| existing.quote == citation.quote) {
+            list.push(citation);
+        }
+        self.composer_focus = true;
+        true
+    }
+
+    pub fn add_citation(&mut self, key: &str, citation: Citation) {
+        if citation.quote.is_empty() {
+            return;
+        }
+        self.citations
+            .entry(key.to_string())
+            .or_default()
+            .push(citation);
+    }
+
+    pub fn remove_citation(&mut self, key: &str, id: &str) {
+        if let Some(list) = self.citations.get_mut(key) {
+            list.retain(|citation| citation.id != id);
+            if list.is_empty() {
+                self.citations.remove(key);
+            }
+        }
+    }
+
+    pub fn take_citations(&mut self, key: &str) -> Vec<Citation> {
+        self.citations.remove(key).unwrap_or_default()
+    }
+
+    pub fn purge_citations(&mut self, key: &str) {
+        self.citations.remove(key);
+    }
+
+    pub fn composer_focus_pending(&self) -> bool {
+        self.composer_focus
+    }
+
+    pub fn take_composer_focus(&mut self) -> bool {
+        std::mem::take(&mut self.composer_focus)
+    }
+
     pub fn begin_review_comment_flush(&mut self, key: &str, source: u64) {
         self.review_comment_flushes
             .entry(key.to_string())
@@ -1242,6 +1362,14 @@ impl AppState {
         }
         self.heal_space_selection();
         changed || self.selected_space != previous_selection
+    }
+
+    pub fn apply_conductors(&mut self, conductors: Vec<zeron_proto::Conductor>) -> bool {
+        if self.conductors == conductors {
+            return false;
+        }
+        self.conductors = conductors;
+        true
     }
 
     fn heal_space_selection(&mut self) {
@@ -1418,6 +1546,14 @@ impl AppState {
     /// honest badge is "Queued", not a Working spinner.
     pub fn send_queued(&self, chat_id: &str, now: DateTime<Utc>) -> bool {
         self.send_pending(chat_id, now) && self.chat_delivery_degraded(chat_id)
+    }
+
+    pub fn apply_attention(&mut self, snapshot: zeron_proto::attention::AttentionSnapshot) -> bool {
+        if self.attention == snapshot {
+            return false;
+        }
+        self.attention = snapshot;
+        true
     }
 
     pub fn apply_devices(&mut self, devices: Vec<Device>) -> bool {
@@ -2137,6 +2273,7 @@ impl AppState {
                 None => true,
                 Some(id) => self.space_row(id).is_some(),
             })
+            .filter(|c| c.lifecycle.at(now) == LifecycleState::Active)
             .map(|c| (self.display_status_for(c, now), c))
             .collect();
         sort_active(&mut rows);
@@ -2146,16 +2283,25 @@ impl AppState {
     /// The sidebar's active list exactly as it is drawn: [`Self::overview_chats`]
     /// narrowed to the current project filter. The jump shortcuts and their
     /// hints both count positions here, so neither can drift from the rows on
-    /// screen.
+    /// screen. `hide_conductor_mains` drops live conductors' main chats while
+    /// the sidebar's Conductor section lists them, so they don't show twice.
     pub fn sidebar_chats(
         &self,
         now: DateTime<Utc>,
         space_filter: Option<&str>,
+        hide_conductor_mains: bool,
     ) -> Vec<(ChatIndicator, &Chat)> {
         let in_filter = self.project_filter(space_filter);
+        let conductor_main = |chat: &Chat| {
+            hide_conductor_mains
+                && self
+                    .conductors
+                    .iter()
+                    .any(|c| !c.archived && c.main_chat_id == chat.id)
+        };
         self.overview_chats(now)
             .into_iter()
-            .filter(|(_, chat)| in_filter(chat))
+            .filter(|(_, chat)| in_filter(chat) && !conductor_main(chat))
             .collect()
     }
 
@@ -2274,6 +2420,11 @@ impl AppState {
     /// chat or not.
     pub fn running_subagents_for(&self, chat_id: &str, now: DateTime<Utc>) -> u32 {
         running_subagents(self.session_for(chat_id), now)
+    }
+
+    /// Background work the chat is still waiting on ("waiting on N tasks").
+    pub fn background_work_for(&self, chat_id: &str, now: DateTime<Utc>) -> u32 {
+        zeron_proto::view::background_work(self.session_for(chat_id), now)
     }
 
     /// Staleness-checked status dot for a chat row. A send in flight reads as
@@ -2412,6 +2563,34 @@ impl AppState {
             .change_request_for_chat(chat, &self.spaces)
     }
 
+    /// Replace this device's pull request watches (from the engine).
+    pub fn set_pull_request_watches(
+        &mut self,
+        watches: Vec<zeron_proto::pull_request_actions::PullRequestWatch>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pull_request_watches == watches {
+            return;
+        }
+        crate::change_requests::set_watched_pull_requests(
+            watches
+                .iter()
+                .filter(|watch| watch.active())
+                .map(|watch| watch.url.clone()),
+        );
+        self.pull_request_watches = watches;
+        cx.notify();
+    }
+
+    pub fn pull_request_watch(
+        &self,
+        url: &str,
+    ) -> Option<&zeron_proto::pull_request_actions::PullRequestWatch> {
+        self.pull_request_watches
+            .iter()
+            .find(|watch| watch.url == url)
+    }
+
     pub fn gate(&self) -> GatePhase {
         gate_phase(&self.connection, self.workspace_scope, self.auth.as_ref())
     }
@@ -2434,6 +2613,8 @@ impl AppState {
         self.transcript_task = None;
         self.change_request_tasks.clear();
         self.change_requests = ChangeRequestClientState::default();
+        self.pull_request_watch_task = None;
+        self.set_pull_request_watches(Vec::new(), cx);
         self.connection = ConnectionStatus::Connecting;
         self.workspace_scope = None;
         self.auth = None;
@@ -2441,8 +2622,10 @@ impl AppState {
         self.device_presentation = None;
         self.session_presence_presentation.clear();
         self.spaces.clear();
+        self.conductors.clear();
         self.chats.clear();
         self.pending_side_chat = None;
+        self.project_relays.clear();
         self.unsaved_side_chat = false;
         self.sessions.clear();
         self.sidebar_preferences = SidebarPreferencesState::default();
@@ -2475,7 +2658,7 @@ impl AppState {
     /// An `unsaved` chat is a hand-started side chat nothing has written yet:
     /// it opens no doc until its first send mints it (see
     /// [`Self::unsaved_side_chat_create`]).
-    pub(crate) fn side_chat_state(
+    pub(crate) fn independent_chat_state(
         parent: &Entity<Self>,
         chat: Chat,
         unsaved: bool,
@@ -2500,6 +2683,15 @@ impl AppState {
         state.select_chat(Some(chat.id), cx);
         state.watch_clock_transitions(cx);
         state
+    }
+
+    pub(crate) fn side_chat_state(
+        parent: &Entity<Self>,
+        chat: Chat,
+        unsaved: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::independent_chat_state(parent, chat, unsaved, cx)
     }
 
     /// This is a side chat's state whose chat its first send has yet to mint.
@@ -2616,13 +2808,14 @@ impl AppState {
         let supports_harness_updates =
             engine_info.supports(zeron_proto::capabilities::HARNESS_UPDATES_V1);
         self.workspace_scope = Some(engine_info.workspace_scope);
+        self.sync_available = engine_info.supports(zeron_proto::capabilities::WORKSPACE_SYNC_V1);
         self.local_device_id = Some(engine_info.device_id.clone());
         self.link_roots_revision = self.link_roots_revision.wrapping_add(1);
         if !supports_harness_updates {
             self.harness_updates.clear();
         }
         self.engine = Some(handle.clone());
-        let mut watch_tasks = Vec::with_capacity(10);
+        let mut watch_tasks = Vec::with_capacity(11);
         if let Some(task) = spawn_deferred_engine_watch(cx, handle.clone()) {
             watch_tasks.push(task);
         }
@@ -2664,6 +2857,18 @@ impl AppState {
                 methods::WATCH_SPACES,
                 AppState::apply_spaces,
             ),
+            spawn_watch(
+                cx,
+                handle.clone(),
+                methods::WATCH_CONDUCTORS,
+                AppState::apply_conductors,
+            ),
+            spawn_watch(
+                cx,
+                handle.clone(),
+                methods::WATCH_ATTENTION,
+                AppState::apply_attention,
+            ),
             // Auth frames parse tolerantly — engine and proto tags differ today.
             spawn_watch(
                 cx,
@@ -2682,7 +2887,10 @@ impl AppState {
             ));
         }
         self.watch_tasks = watch_tasks;
+        // The one-time anonymous usage stats notice (first launch only).
+        crate::settings::telemetry::show_notice_once(handle.clone(), cx);
         self.reconcile_change_request_watches(cx);
+        self.pull_request_watch_task = Some(spawn_pull_request_watch_refresh(cx, handle.clone()));
         // EngineInfo is part of the attachment boundary: views must know which
         // data profile they reached before they are allowed to render Ready.
         self.connection = ConnectionStatus::Ready;
@@ -2790,6 +2998,7 @@ impl AppState {
     /// watch server-side. Selecting a chat also lands in its space and marks it
     /// seen (a global-list click must switch the tab strip too).
     pub fn select_chat(&mut self, chat_id: Option<String>, cx: &mut Context<Self>) {
+        self.kept_unread = None;
         if let Some(id) = &chat_id
             && !self.is_unsaved_side_chat(id)
         {
@@ -2986,6 +3195,9 @@ impl AppState {
     }
 
     pub fn mark_chat_seen(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if self.kept_unread.as_deref() == Some(chat_id) {
+            return;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else {
             return;
         };
@@ -3002,6 +3214,91 @@ impl AppState {
             let params = serde_json::json!({ "op": "markChatSeen", "chatId": chat_id });
             if let Err(err) = handle.client().call(methods::MUTATE, params).await {
                 tracing::warn!(chat = %chat_id, error = %err, "markChatSeen failed");
+            }
+        })
+        .detach();
+    }
+
+    /// Mark a chat unread on every device; returns the seen marker it had, for
+    /// an undo. The open chat stays unread while it is looked at.
+    pub fn mark_chat_unread(
+        &mut self,
+        chat_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<DateTime<Utc>> {
+        let chat = self.chats.iter_mut().find(|c| c.id == chat_id)?;
+        let seen_at = chat.last_seen_at.take();
+        if self.selected_chat.as_deref() == Some(chat_id) {
+            self.kept_unread = Some(chat_id.to_owned());
+        }
+        cx.notify();
+        self.spawn_mutate(
+            serde_json::json!({ "op": "markChatUnread", "chatId": chat_id }),
+            cx,
+        );
+        seen_at
+    }
+
+    /// Undo a Mark as unread: put the seen marker back (it only moves
+    /// forward, so newer activity stays unread).
+    pub fn restore_chat_seen(
+        &mut self,
+        chat_id: &str,
+        seen_at: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.kept_unread.as_deref() == Some(chat_id) {
+            self.kept_unread = None;
+        }
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id)
+            && chat.last_seen_at.is_none()
+        {
+            chat.last_seen_at = Some(seen_at);
+        }
+        cx.notify();
+        self.spawn_mutate(
+            serde_json::json!({
+                "op": "markChatSeen",
+                "chatId": chat_id,
+                "at": seen_at.timestamp_millis(),
+            }),
+            cx,
+        );
+    }
+
+    /// Settle, snooze or wake a chat, showing it at once; the engine's row
+    /// follows (or the failure toasts and the next frame puts it back).
+    pub fn set_chat_lifecycle(
+        &mut self,
+        chat_id: &str,
+        lifecycle: LifecycleState,
+        expected: Option<LifecycleState>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            chat.lifecycle = ChatLifecycle::new(lifecycle, Utc::now());
+        }
+        cx.notify();
+        let mut params = serde_json::json!({
+            "op": "setChatLifecycle",
+            "chatId": chat_id,
+            "lifecycle": lifecycle,
+        });
+        if let Some(expected) = expected {
+            params["expected"] = serde_json::json!(expected);
+        }
+        self.spawn_mutate(params, cx);
+    }
+
+    /// Fire a `Mutate`, toasting a refusal.
+    fn spawn_mutate(&self, params: serde_json::Value, cx: &mut Context<Self>) {
+        let Some(handle) = self.engine.clone() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            if let Err(err) = handle.client().call(methods::MUTATE, params).await {
+                let message = err.to_string();
+                cx.update(|cx| crate::toast::error(cx, message));
             }
         })
         .detach();
@@ -3122,6 +3419,38 @@ fn spawn_chats_watch(cx: &mut Context<AppState>, handle: EngineHandle) -> Task<(
 
 pub use zeron_proto::version_triple;
 
+/// Re-read this device's pull request watches every two minutes: the engine
+/// starts some on its own (a chat opened the PR) and their state moves.
+fn spawn_pull_request_watch_refresh(cx: &mut Context<AppState>, handle: EngineHandle) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            match handle
+                .client()
+                .call(methods::LIST_PULL_REQUEST_WATCHES, serde_json::json!({}))
+                .await
+            {
+                Ok(value) => {
+                    if let Ok(watches) = serde_json::from_value::<
+                        Vec<zeron_proto::pull_request_actions::PullRequestWatch>,
+                    >(value)
+                        && this
+                            .update(cx, |state, cx| state.set_pull_request_watches(watches, cx))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                // An older engine: nothing to show, nothing to poll.
+                Err(RpcError::UnknownMethod(_)) => return,
+                Err(_) => {}
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(120))
+                .await;
+        }
+    })
+}
+
 fn spawn_change_request_watch(
     cx: &mut Context<AppState>,
     handle: EngineHandle,
@@ -3130,6 +3459,10 @@ fn spawn_change_request_watch(
 ) -> Task<()> {
     cx.spawn(async move |this, cx| {
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        // A host that rejects the checkout (a removed worktree, a folder it
+        // no longer knows) keeps rejecting it, so failed subscribes back off.
+        const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+        let mut retry_delay = RETRY_DELAY;
         loop {
             let params = watch_params(&target, local_device_id.as_deref());
 
@@ -3138,7 +3471,10 @@ fn spawn_change_request_watch(
                 .subscribe_checked(methods::WATCH_CHECKOUT_CHANGE_REQUEST, params)
                 .await
             {
-                Ok(subscription) => subscription,
+                Ok(subscription) => {
+                    retry_delay = RETRY_DELAY;
+                    subscription
+                }
                 Err(RpcError::UnknownMethod(_)) => {
                     tracing::debug!(
                         device = %target.device_id,
@@ -3168,7 +3504,8 @@ fn spawn_change_request_watch(
                     if this.update(cx, |_, _| {}).is_err() {
                         return;
                     }
-                    cx.background_executor().timer(RETRY_DELAY).await;
+                    cx.background_executor().timer(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                     continue;
                 }
             };
@@ -3706,19 +4043,25 @@ mod tests {
         zeron_engine::EngineProfile::local(dir.path()).unwrap();
         std::fs::create_dir(dir.path().join("profiles")).unwrap();
         std::fs::write(dir.path().join("profiles/local"), b"not a directory").unwrap();
-        let port = free_port().await;
+        // Hand bootstrap a listener already bound: releasing a "free" port
+        // and asking bootstrap to bind it again let any process on the host
+        // take the port in between, and then answer the final check below.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
 
-        let error = match EngineHandle::bootstrap(EngineBootConfig {
-            data_dir: dir.path().to_path_buf(),
-            ipc_port: port,
-            edge_url: "http://127.0.0.1:1".into(),
-            edge_token: None,
-            org_id: None,
-            workos_client_id: Some("client_test".into()),
-            default_harness: HarnessId::Mock,
-        })
-        .await
-        {
+        let bootstrap = EngineHandle::bootstrap_with(
+            EngineBootConfig {
+                data_dir: dir.path().to_path_buf(),
+                ipc_port: port,
+                edge_url: "http://127.0.0.1:1".into(),
+                edge_token: None,
+                org_id: None,
+                workos_client_id: Some("client_test".into()),
+                default_harness: HarnessId::Mock,
+            },
+            Some(listener),
+        );
+        let error = match bootstrap.await {
             Ok(handle) => {
                 handle.shutdown().await;
                 panic!("a corrupt local store must fail bootstrap")
@@ -3727,12 +4070,19 @@ mod tests {
         };
 
         assert!(!format!("{error:#}").is_empty());
-        assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err(),
-            "failed bootstrap must release the IPC listener"
-        );
+        // Binding the port again succeeds only once nothing listens on it.
+        // Wait for that rather than test it once: a child process another
+        // thread forks at this instant holds a copy of every open descriptor,
+        // the closed listener included, until it execs microseconds later. A
+        // listener bootstrap really leaked never releases and still fails.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed bootstrap must release the IPC listener"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -4097,6 +4447,8 @@ mod tests {
             harness_session_id: None,
             harness_session_cwd: None,
             parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
             space_id: None,
             last_seen_at: None,
             room_gen: None,
@@ -4149,6 +4501,7 @@ mod tests {
             status: None,
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         }
     }
 
@@ -5081,7 +5434,7 @@ mod tests {
         // Filtering on either checkout shows the whole repository's chats.
         for filter in ["remote", "local"] {
             let mut ids: Vec<&str> = state
-                .sidebar_chats(Utc::now(), Some(filter))
+                .sidebar_chats(Utc::now(), Some(filter), false)
                 .iter()
                 .map(|(_, c)| c.id.as_str())
                 .collect();
@@ -5089,7 +5442,7 @@ mod tests {
             assert_eq!(ids, ["on-local", "on-remote"], "filter {filter}");
         }
         let other_only: Vec<&str> = state
-            .sidebar_chats(Utc::now(), Some("other"))
+            .sidebar_chats(Utc::now(), Some("other"), false)
             .iter()
             .map(|(_, c)| c.id.as_str())
             .collect();
@@ -5421,6 +5774,7 @@ mod tests {
         let mut state = AppState::new();
         state.apply_chats(vec![chat("a", 0, None), chat("b", 1, None)]);
         let config = zeron_proto::ChatConfig {
+            instance: None,
             harness: HarnessId::ClaudeCode,
             model: Some("claude-fable-5".into()),
             reasoning: Some(zeron_proto::ReasoningLevel::XHigh),
@@ -5446,6 +5800,7 @@ mod tests {
         state.apply_chat_config(
             "missing",
             zeron_proto::ChatConfig {
+                instance: None,
                 harness: HarnessId::ClaudeCode,
                 model: None,
                 reasoning: None,
@@ -5467,6 +5822,31 @@ mod tests {
     }
 
     #[test]
+    fn settled_and_snoozed_chats_leave_the_sidebar_until_the_snooze_ends() {
+        let now = Utc::now();
+        let mut state = AppState::new();
+        let mut settled = chat("settled", 0, Some(1));
+        settled.lifecycle = ChatLifecycle::new(LifecycleState::Settled, now);
+        let mut snoozed = chat("snoozed", 0, Some(2));
+        snoozed.lifecycle = ChatLifecycle::new(
+            LifecycleState::Snoozed {
+                until: now + TimeDelta::hours(1),
+            },
+            now,
+        );
+        state.apply_chats(vec![settled, snoozed, chat("active", 0, Some(3))]);
+        let listed = |at| -> Vec<String> {
+            state
+                .sidebar_chats(at, None, false)
+                .into_iter()
+                .map(|(_, c)| c.id.clone())
+                .collect()
+        };
+        assert_eq!(listed(now), ["active"]);
+        assert_eq!(listed(now + TimeDelta::hours(1)), ["active", "snoozed"]);
+    }
+
+    #[test]
     fn visible_chats_hide_spawned_children() {
         let now = Utc::now();
         let mut state = AppState::new();
@@ -5477,7 +5857,7 @@ mod tests {
         assert_eq!(visible, ["parent"]);
         // The sidebar list and jump slots follow the same rule.
         let rows: Vec<&str> = state
-            .sidebar_chats(now, None)
+            .sidebar_chats(now, None, false)
             .into_iter()
             .map(|(_, c)| c.id.as_str())
             .collect();
@@ -5541,7 +5921,7 @@ mod tests {
 
         // The archived row is not in the active list, so no slot reaches it.
         let order: Vec<&str> = state
-            .sidebar_chats(now, None)
+            .sidebar_chats(now, None, false)
             .iter()
             .map(|(_, c)| c.id.as_str())
             .collect();
@@ -5550,11 +5930,43 @@ mod tests {
 
         // A project filter renumbers: the visible rows only.
         let filtered: Vec<&str> = state
-            .sidebar_chats(now, Some("s2"))
+            .sidebar_chats(now, Some("s2"), false)
             .iter()
             .map(|(_, c)| c.id.as_str())
             .collect();
         assert_eq!(filtered, ["b"]);
+    }
+
+    #[test]
+    fn a_live_conductor_main_chat_leaves_sessions_while_the_section_shows_it() {
+        let now = Utc::now();
+        let mut state = AppState::new();
+        state.apply_chats(vec![chat("main", 0, Some(2)), chat("plain", 1, Some(1))]);
+        let conductor = |archived| zeron_proto::Conductor {
+            id: "c1".into(),
+            name: "Acme".into(),
+            purpose: None,
+            folder: "/tmp/acme".into(),
+            device_id: "d1".into(),
+            main_chat_id: "main".into(),
+            space_ids: vec![],
+            config: None,
+            notes: String::new(),
+            archived,
+            created_at: now,
+        };
+        state.apply_conductors(vec![conductor(false)]);
+        let ids = |state: &AppState, hide| {
+            state
+                .sidebar_chats(now, None, hide)
+                .iter()
+                .map(|(_, c)| c.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&state, true), ["plain"]);
+        assert_eq!(ids(&state, false).len(), 2, "section hidden: keep the row");
+        state.apply_conductors(vec![conductor(true)]);
+        assert_eq!(ids(&state, true).len(), 2, "archived conductors aren't listed");
     }
 
     #[test]
@@ -5586,6 +5998,7 @@ mod tests {
             status: None,
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         };
         let row = |id: &str| zeron_doc::QueuedMessage {
             id: id.into(),
@@ -5624,6 +6037,7 @@ mod tests {
             status: None,
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         };
         state.push_echo("c1", echo.clone());
         // Duplicate pushes dedupe.
@@ -6132,7 +6546,11 @@ mod tests {
     }
 }
 
-#[cfg(any(feature = "appshots-fixture", feature = "pull-request-fixture"))]
+#[cfg(any(
+    feature = "appshots-fixture",
+    feature = "pull-request-fixture",
+    feature = "project-path-fixture"
+))]
 impl AppState {
     /// Keep fixture documents deterministic while using the real attachment RPC.
     pub fn fixture_attachment_engine(&mut self, engine: EngineHandle) {
@@ -6140,9 +6558,10 @@ impl AppState {
     }
 }
 
-#[cfg(feature = "project-palette-fixture")]
+#[cfg(any(test, feature = "project-palette-fixture"))]
 impl AppState {
-    /// Seed provider metadata for the isolated native sidebar review fixture.
+    /// Seed provider metadata for the isolated native sidebar review fixture
+    /// and for tests that click a sidebar badge.
     pub fn fixture_sidebar_change_request(
         &mut self,
         snapshot: zeron_proto::CheckoutChangeRequestStatus,

@@ -386,6 +386,19 @@ impl PullRequestsPage {
         -self.board_list.scroll_px_offset_for_scrollbar().y
     }
 
+    /// Show `items` as a loaded board, without an engine.
+    #[cfg(test)]
+    pub(crate) fn show_test_items(
+        &mut self,
+        items: Vec<ChangeRequestListItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.items = items;
+        self.view_items = None;
+        self.load_state = PullRequestsLoadState::Ready;
+        cx.notify();
+    }
+
     /// The board's rows for the current list, view, stars and collapsed
     /// groups. Rebuilt only when one of those changes; the list state is
     /// spliced so the row at the top of the viewport stays put.
@@ -2499,6 +2512,7 @@ impl Render for PullRequestsPage {
                                                 .id("pull-requests-clear-search")
                                                 .role(gpui::Role::Button)
                                                 .aria_label("Clear search")
+                                                .tooltip(widgets::text_tooltip("Clear search"))
                                                 .tab_index(0)
                                                 .size(px(24.0))
                                                 .flex()
@@ -3710,6 +3724,8 @@ mod tests {
             harness_session_id: None,
             harness_session_cwd: None,
             parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
             space_id: Some(space.into()),
             last_seen_at: None,
             room_gen: None,
@@ -4202,6 +4218,10 @@ mod tests {
             assert_eq!(page.recent_repositories(), ["owner/current"]);
             page
         });
+        // The menu's entrance animation runs on the wall clock and moves the
+        // card a few pixels while it plays; snap it so the bounds below are
+        // comparable however fast the test runs.
+        cx.update(|_, cx| crate::motion::set_reduced_motion(cx, true));
         let click = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
             let bounds = cx.debug_bounds(selector).unwrap();
             cx.simulate_mouse_down(

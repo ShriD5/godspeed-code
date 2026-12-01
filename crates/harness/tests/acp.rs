@@ -14,7 +14,7 @@ use zeron_harness::{
     AcpHarness, CancellationToken, Harness, HarnessError, RunControls, SteerMessage,
 };
 use zeron_proto::{
-    AgentEvent, DoneStatus, HarnessId, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
+    AccessMode, AgentEvent, DoneStatus, HarnessId, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
     TodoItem, TodoStatus, ToolCall, UserInputAnswer,
 };
 
@@ -37,6 +37,7 @@ fn harness() -> AcpHarness {
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        instance: None,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -50,6 +51,7 @@ fn request(prompt: &str) -> RunRequest {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     }
 }
 
@@ -631,6 +633,41 @@ async fn refusal_maps_to_an_errored_done() {
     assert_eq!(dones.len(), 1);
     assert_eq!(dones[0].0, DoneStatus::Errored);
     assert!(dones[0].1.as_deref().unwrap_or("").contains("refused"));
+}
+
+/// An agent's quota error ends the turn usage-limited with the wait its text
+/// names; a full context window is an ordinary failure.
+#[tokio::test]
+async fn quota_errors_end_the_turn_limited_and_context_overflow_does_not() {
+    let (quota_controls, _steer, _token) = controls();
+    let before = chrono::Utc::now();
+    let events = run_to_end(&harness(), request("scenario:quota"), quota_controls).await;
+    let limits: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::UsageLimit { reset_at, .. } => Some(*reset_at),
+            _ => None,
+        })
+        .collect();
+    let [Some(reset)] = limits.as_slice() else {
+        panic!("one limit with a reset: {events:?}");
+    };
+    let wait = *reset - before;
+    assert!(
+        wait >= chrono::TimeDelta::minutes(149) && wait <= chrono::TimeDelta::minutes(151),
+        "{wait:?}"
+    );
+    assert_eq!(dones(&events).last().map(|d| d.0), Some(DoneStatus::Errored));
+
+    let (full_controls, _steer, _token) = controls();
+    let events = run_to_end(&harness(), request("scenario:context-full"), full_controls).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::UsageLimit { .. })),
+        "{events:?}"
+    );
+    assert_eq!(dones(&events).last().map(|d| d.0), Some(DoneStatus::Errored));
 }
 
 #[tokio::test]
@@ -1284,7 +1321,9 @@ async fn stale_prompt_complete_never_settles_a_newer_turn() {
     // Grok-style `_meta` usage on the response is captured.
     assert!(events.contains(&AgentEvent::Usage {
         input_tokens: 9,
-        output_tokens: 4
+        output_tokens: 4,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
     }));
 }
 
@@ -2585,4 +2624,114 @@ async fn permission_requests_follow_the_access_mode() {
     let outside = asked[1].approval.as_ref().unwrap();
     assert_eq!(outside.kind, ApprovalKind::FileChange);
     assert_eq!(outside.paths, ["/etc/hosts"]);
+}
+
+fn answering_controls(
+    answer: Option<&'static str>,
+) -> (RunControls, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let (controls, _steer, _token) = controls();
+    let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let record = asked.clone();
+    let controls = RunControls {
+        request_input: Box::new(move |questions| {
+            let (tx, rx) = oneshot::channel();
+            record
+                .lock()
+                .unwrap()
+                .extend(questions.iter().map(|q| q.question.clone()));
+            if let Some(answer) = answer {
+                let _ = tx.send(
+                    questions
+                        .iter()
+                        .map(|q| UserInputAnswer {
+                            question_id: q.id.clone(),
+                            labels: vec![answer.into()],
+                        })
+                        .collect(),
+                );
+            }
+            rx
+        }),
+        ..controls
+    };
+    (controls, asked)
+}
+
+#[tokio::test]
+async fn fx_selects_models_and_enforces_policy_on_new_and_loaded_sessions() {
+    let harness = AcpHarness::fx().with_executable(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-fx.py"),
+    );
+    let models = harness.models().await.unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["model-a", "model-b"]
+    );
+    for resume in [None, Some("fx-session".to_string())] {
+        let mut req = request("hello");
+        req.model = Some("model-b".into());
+        req.resume = resume;
+        req.set_access_mode(AccessMode::Supervised);
+        let (control, sender, _) = controls();
+        drop(sender);
+        let events = run_to_end(&harness, req, control).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn fx_rejected_model_never_falls_back_to_another_model() {
+    let harness = AcpHarness::fx().with_executable(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-fx.py"),
+    );
+    let mut req = request("hello");
+    req.model = Some("rejected-model".into());
+    let (control, sender, _) = controls();
+    drop(sender);
+    let stream = harness.run(req, control).await.unwrap();
+    let events = stream.collect::<Vec<_>>().await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Ok(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            ..
+        })
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        Ok(AgentEvent::Done {
+            status: DoneStatus::Completed,
+            ..
+        })
+    )));
+}
+
+#[tokio::test]
+async fn fx_permissions_follow_godspeed_access_mode() {
+    for (access, answer, expected, question_count) in [
+        (AccessMode::Supervised, Some("No"), "deny", 1),
+        (AccessMode::Supervised, Some("Yes"), "allow", 1),
+        (AccessMode::FullAccess, Some("No"), "allow", 0),
+    ] {
+        let harness = AcpHarness::fx().with_executable(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-fx.py"),
+        );
+        let mut req = request("permission");
+        req.model = Some("model-b".into());
+        req.set_access_mode(access);
+        let (control, asked) = answering_controls(answer);
+        let events = run_to_end(&harness, req, control).await;
+        assert_eq!(asked.lock().unwrap().len(), question_count);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TextDelta { text } if text == expected))
+        );
+    }
 }

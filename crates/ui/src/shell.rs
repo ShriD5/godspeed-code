@@ -66,36 +66,58 @@ use crate::theme::Theme;
 use crate::transcript::{self, Transcript, TranscriptEvent};
 
 mod actions_ui;
+mod agent_preview;
+mod add_to_device_ui;
+mod conductor_ui;
 mod chat_dropzone;
 #[cfg(test)]
 mod chat_dropzone_tests;
 mod chat_pull_requests;
 #[cfg(test)]
 mod chat_rename_tests;
+mod closed_tabs;
 mod command_palette;
+mod detached_sessions;
+mod delete_chat;
 mod file_mutations;
+mod find_bar;
 mod files_panel;
 mod git_actions_ui;
-mod harness_updates;
+pub(crate) mod harness_updates;
+mod inbox_entry;
+mod zoomies_section;
+mod mission_control_entry;
+mod question_timeout_menu;
 mod navigation_focus;
 #[cfg(test)]
 mod navigation_tests;
 mod panel_layout;
+#[cfg(test)]
+mod palette_shortcut_tests;
 use panel_layout::{AuxiliaryPanel, FitInputs, HorizontalPanelFit, panel_content_tween};
 #[cfg(test)]
 mod panel_interaction_tests;
 pub(crate) mod project_icon;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod pull_request_destination_tests;
 mod pull_request_pane;
+mod session_hover_card;
 mod session_info;
+mod session_lanes;
 mod side_chats;
 mod sidebar_pins;
 mod sidebar_sections;
+mod sidebar_selection;
 mod search_warm;
 pub(crate) mod spaces;
+mod thread_lifecycle;
 mod thread_search;
 use side_chats::SideChatTab;
+use detached_sessions::DetachedSessionWindow;
 mod tabs;
+use tabs::NewSessionTarget;
 mod voice_stage;
+mod worktree_env_ui;
 use voice_stage::VOICE_STAGE_ORB_SCALE;
 
 use spaces::{AddSpaceFlow, RenameSpaceDialog};
@@ -124,13 +146,23 @@ actions!(
         ToggleFiles,
         AddSpacePalette,
         ToggleCommandPalette,
+        FindInThread,
         OpenModelPicker,
+        OpenProjectPicker,
         CycleAccessMode,
+        IncreaseEffort,
+        DecreaseEffort,
         NewSession,
         OpenSettings,
         NextSession,
         PrevSession,
-        ArchiveSession
+        ArchiveSession,
+        SettleSession,
+        NavigateBack,
+        NavigateForward,
+        ToggleDiffPane,
+        ReopenClosedTab,
+        ToggleMissionControl
     ]
 );
 
@@ -205,15 +237,46 @@ fn move_settings_focus(
 enum ChatMenuPage {
     Root,
     Copy,
+    Snooze,
+    QuestionTimeout,
 }
 
-/// Hover-intent keys for the chat menu's rows; only Copy owns a submenu.
+impl ChatMenuPage {
+    /// The submenu a hovered row opens: Copy and Snooze own one.
+    fn for_row(key: u8) -> Self {
+        match key {
+            CHAT_MENU_ROW_COPY => Self::Copy,
+            CHAT_MENU_ROW_SNOOZE => Self::Snooze,
+            CHAT_MENU_ROW_QUESTION_TIMEOUT => Self::QuestionTimeout,
+            _ => Self::Root,
+        }
+    }
+
+    fn row(self) -> Option<u8> {
+        match self {
+            Self::Root => None,
+            Self::Copy => Some(CHAT_MENU_ROW_COPY),
+            Self::Snooze => Some(CHAT_MENU_ROW_SNOOZE),
+            Self::QuestionTimeout => Some(CHAT_MENU_ROW_QUESTION_TIMEOUT),
+        }
+    }
+}
+
+/// Hover-intent keys for the chat menu's rows.
 const CHAT_MENU_ROW_RENAME: u8 = 0;
 const CHAT_MENU_ROW_PIN: u8 = 1;
 const CHAT_MENU_ROW_ARCHIVE: u8 = 2;
 const CHAT_MENU_ROW_COPY: u8 = 3;
 const CHAT_MENU_ROW_DELETE: u8 = 4;
 const CHAT_MENU_ROW_TAB: u8 = 5;
+const CHAT_MENU_ROW_SETTLE: u8 = 9;
+const CHAT_MENU_ROW_SNOOZE: u8 = 10;
+const CHAT_MENU_ROW_WAKE: u8 = 11;
+const CHAT_MENU_ROW_UNREAD: u8 = 12;
+const CHAT_MENU_ROW_QUESTION_TIMEOUT: u8 = 13;
+const CHAT_MENU_ROW_NEW_WINDOW: u8 = 14;
+const CHAT_MENU_ROW_SCHEDULE: u8 = 15;
+const CHAT_MENU_ROW_REGENERATE_TITLE: u8 = 16;
 
 #[derive(Clone, Copy)]
 enum TabCloseAction {
@@ -298,7 +361,9 @@ fn composer_target_width(panel_width: f32, content_width: f32, docked: bool) -> 
 }
 
 fn titlebar_new_session_alpha(route: &Route, has_selected_chat: bool) -> f32 {
-    if matches!(route, Route::PullRequests) || (matches!(route, Route::Chat) && has_selected_chat) {
+    if matches!(route, Route::PullRequests | Route::Inbox)
+        || (matches!(route, Route::Chat) && has_selected_chat)
+    {
         1.0
     } else {
         0.0
@@ -401,6 +466,8 @@ pub fn cluster_clearance(
 /// (Re-)apply the whole app keymap: clears every binding, restores the composer
 /// map, then binds the customizable shortcuts from `keymap` (feature-inventory
 /// §1.4). Invalid persisted combos fall back to that shortcut's default.
+/// Everything is written in US keys and bound where the active keyboard layout
+/// types them (see [`localize_key_bindings`]); re-run on a layout switch.
 pub fn apply_keymap(
     cx: &mut App,
     keymap: &KeymapConfig,
@@ -415,7 +482,8 @@ pub fn apply_keymap(
             platform_combo(fallback)
         }
     }
-    crate::appshots::set_shortcut(&keymap.capture_appshot);
+    let equivalents = crate::settings::key_equivalents(cx);
+    crate::appshots::set_shortcut(&keymap.capture_appshot, &equivalents);
     cx.clear_key_bindings();
     // `clear_key_bindings` also removes the contextual editing actions that
     // gpui-base installed at startup. Reinitialize the component layer before
@@ -430,6 +498,15 @@ pub fn apply_keymap(
         crate::composer::ToggleDictation,
         Some("MessageComposer"),
     )]);
+    // The prompt stash acts only in the message composer; with nothing to
+    // stash it passes the key on (Save file shares Cmd+S).
+    if !keymap.stash_prompt.is_empty() {
+        cx.bind_keys([KeyBinding::new(
+            &valid_or_default(&keymap.stash_prompt, ShortcutId::StashPrompt.default_combo()),
+            crate::composer::StashPrompt,
+            Some("MessageComposer"),
+        )]);
+    }
     // Fixed app-level shortcuts (Settings on every platform; ⌘Q quit, ⌘W
     // close, ⌘M minimize, ⌘H hide on macOS) — these back the native menu
     // key equivalents and must survive keymap re-application.
@@ -499,9 +576,21 @@ pub fn apply_keymap(
         // Fixed: ⌘K summons the command palette.
         // Pressing it again dismisses.
         KeyBinding::new(&platform_combo("mod-k"), ToggleCommandPalette, None),
+        // Fixed: ⌘Z outside a text field undoes the last sidebar lifecycle
+        // action (text fields bind their own); a terminal keeps the key.
+        KeyBinding::new(&platform_combo("mod-z"), crate::composer::Undo, None),
+        KeyBinding::new(&platform_combo("mod-z"), gpui::NoAction, Some("Terminal")),
         KeyBinding::new(
             &valid_or_default(&keymap.open_model_picker, "mod-/"),
             OpenModelPicker,
+            None,
+        ),
+        KeyBinding::new(
+            &valid_or_default(
+                keymap.get(ShortcutId::OpenProjectPicker),
+                ShortcutId::OpenProjectPicker.default_combo(),
+            ),
+            OpenProjectPicker,
             None,
         ),
         KeyBinding::new(
@@ -513,7 +602,36 @@ pub fn apply_keymap(
             None,
         ),
     ]);
+    bind_unless_taken(cx, keymap, ShortcutId::IncreaseEffort, IncreaseEffort);
+    bind_unless_taken(cx, keymap, ShortcutId::DecreaseEffort, DecreaseEffort);
+    bind_unless_taken(cx, keymap, ShortcutId::SettleSession, SettleSession);
+    bind_unless_taken(cx, keymap, ShortcutId::NavigateBack, NavigateBack);
+    bind_unless_taken(cx, keymap, ShortcutId::NavigateForward, NavigateForward);
+    bind_unless_taken(cx, keymap, ShortcutId::ToggleDiffPane, ToggleDiffPane);
+    bind_unless_taken(cx, keymap, ShortcutId::ReopenClosedTab, ReopenClosedTab);
+    bind_unless_taken(cx, keymap, ShortcutId::MissionControl, ToggleMissionControl);
+    // Off macOS the primary is ctrl, and ctrl+[ is Escape to a terminal.
+    if !cfg!(target_os = "macos") {
+        for id in [ShortcutId::NavigateBack, ShortcutId::NavigateForward] {
+            let combo = platform_combo(keymap.get(id));
+            if Keystroke::parse(&combo).is_ok() {
+                cx.bind_keys([KeyBinding::new(&combo, gpui::NoAction, Some("Terminal"))]);
+            }
+        }
+    }
     crate::browser::bind_keys(cx, keymap);
+    // Fixed: ⌘F finds in the open thread, unless a remapped shortcut took it.
+    let find = Keystroke::parse(&platform_combo(find_bar::COMBO)).ok();
+    let find_taken = ShortcutId::ALL
+        .iter()
+        .any(|id| Keystroke::parse(&platform_combo(keymap.get(*id))).ok() == find);
+    if !find_taken {
+        cx.bind_keys([KeyBinding::new(
+            &platform_combo(find_bar::COMBO),
+            FindInThread,
+            None,
+        )]);
+    }
     // ⌘1..⌘9 open the sidebar's first nine rows. A slot left unbound (an empty
     // combo in a hand-edited file) binds nothing rather than falling back —
     // the user cleared it on purpose.
@@ -544,6 +662,128 @@ pub fn apply_keymap(
             ),
         ]
     }));
+    localize_key_bindings(cx, &equivalents);
+    crate::settings::set_bound_key_equivalents(equivalents);
+}
+
+/// ⌘K reports (2026-10-30) gave no trace of where the key went. Log each
+/// one GPUI dispatches, with the action it resolved to (none means no binding
+/// matched) and the focused key contexts. No line at all for a press means
+/// the key never reached GPUI: the preview page's monitor logs its own
+/// forwards, so silence there too points outside the app (a global hotkey).
+fn log_palette_keystroke(event: &gpui::KeystrokeEvent) {
+    let keystroke = &event.keystroke;
+    let primary = if cfg!(target_os = "macos") {
+        keystroke.modifiers.platform
+    } else {
+        keystroke.modifiers.control
+    };
+    if !primary || keystroke.key != "k" {
+        return;
+    }
+    let contexts = event
+        .context_stack
+        .iter()
+        .map(|context| format!("{context:?}"))
+        .collect::<Vec<_>>()
+        .join(" > ");
+    tracing::info!(
+        target: "godspeed::keys",
+        keystroke = %keystroke.unparse(),
+        action = event.action.as_ref().map_or("none", |action| action.name()),
+        %contexts,
+        "palette chord dispatched"
+    );
+}
+
+/// Move every binding to the key the active layout types for it. Combos are
+/// written in US keys, like the macOS menus they mirror; Apple relocates
+/// those per layout (AZERTY ⌘1 is ⌘&, ⌘/ is ⌘:, ⌘[ is ⌘^) and gpui ships
+/// the same table, but `KeyBinding::new` never applies it — to Godspeed's
+/// bindings or gpui-base's editor map. Order is kept: gpui breaks ties
+/// between equally deep matches by binding order.
+fn localize_key_bindings(cx: &mut App, equivalents: &crate::settings::KeyEquivalents) {
+    if equivalents.is_empty() {
+        return;
+    }
+    let bindings: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .map(|binding| localize_binding(binding, equivalents))
+        .collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(bindings);
+}
+
+fn localize_binding(
+    binding: &KeyBinding,
+    equivalents: &crate::settings::KeyEquivalents,
+) -> KeyBinding {
+    let mut moved = false;
+    let source = binding
+        .keystrokes()
+        .iter()
+        .map(|keystroke| {
+            let keystroke = keystroke.inner();
+            let key = crate::settings::localize_key(&keystroke.key, equivalents);
+            moved |= key != keystroke.key.as_str();
+            Keystroke {
+                key: key.into_owned(),
+                ..keystroke.clone()
+            }
+            .unparse()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !moved {
+        return binding.clone();
+    }
+    match KeyBinding::load(
+        &source,
+        binding.action().boxed_clone(),
+        binding.predicate(),
+        false,
+        binding.action_input(),
+        &gpui::DummyKeyboardMapper,
+    ) {
+        Ok(mut localized) => {
+            if let Some(meta) = binding.meta() {
+                localized.set_meta(meta);
+            }
+            localized
+        }
+        Err(error) => {
+            tracing::warn!(%error, %source, "unbindable localized shortcut; keeping US key");
+            binding.clone()
+        }
+    }
+}
+
+/// Bind a shortcut that older keymaps may already use for another action:
+/// on a clash the existing binding keeps the key and this one stays unbound.
+fn bind_unless_taken<A: gpui::Action>(
+    cx: &mut App,
+    keymap: &KeymapConfig,
+    id: ShortcutId,
+    action: A,
+) {
+    let keystroke = |combo: &str| Keystroke::parse(&platform_combo(combo)).ok();
+    let Some(combo) = [keymap.get(id), id.default_combo()]
+        .into_iter()
+        .find(|combo| keystroke(combo).is_some())
+    else {
+        return;
+    };
+    let own = keystroke(combo);
+    let taken = ShortcutId::ALL
+        .iter()
+        .any(|other| *other != id && !id.shares_combo(*other) && keystroke(keymap.get(*other)) == own);
+    if taken {
+        tracing::warn!(?id, "shortcut combo already in use; leaving it unbound");
+        return;
+    }
+    cx.bind_keys([KeyBinding::new(&platform_combo(combo), action, None)]);
 }
 
 /// The settings sections (feature-inventory §1.5 routes).
@@ -565,22 +805,25 @@ pub enum SettingsSection {
     General,
     Appshots,
     Archived,
-    /// Always-on agents and their run inbox. (`Agents` above is the legacy
-    /// Accounts alias, so this page needs its own name.)
+    /// Always-on agents and their run inbox, labeled "Zoomies". (`Agents`
+    /// above is the legacy Accounts alias, so this page needs its own name.)
     AlwaysOn,
     /// Chats brought over from T3 Code, Claude Code, Codex and Cursor.
     Import,
+    /// The usage cockpit: every account's plan limits in one place.
+    Usage,
 }
 
 impl SettingsSection {
     /// Sections shown in Settings. `Agents` is a legacy Accounts route alias.
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 13] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
         SettingsSection::Voice,
         SettingsSection::Shortcuts,
         SettingsSection::Harnesses,
+        SettingsSection::Usage,
         SettingsSection::Devices,
         SettingsSection::Files,
         SettingsSection::AlwaysOn,
@@ -631,6 +874,7 @@ impl SettingsSection {
             SettingsSection::Archived => "archived",
             SettingsSection::AlwaysOn => "always-on",
             SettingsSection::Import => "import",
+            SettingsSection::Usage => "usage",
         }
     }
 
@@ -648,8 +892,9 @@ impl SettingsSection {
             "general" | "conversations" => SettingsSection::General,
             "appshots" => SettingsSection::Appshots,
             "archived" => SettingsSection::Archived,
-            "always-on" => SettingsSection::AlwaysOn,
+            "always-on" | "zoomies" => SettingsSection::AlwaysOn,
             "import" => SettingsSection::Import,
+            "usage" => SettingsSection::Usage,
             _ => return None,
         })
     }
@@ -675,8 +920,9 @@ impl SettingsSection {
             SettingsSection::General => "General",
             SettingsSection::Appshots => "Appshots",
             SettingsSection::Archived => "Archived sessions",
-            SettingsSection::AlwaysOn => "Agents",
+            SettingsSection::AlwaysOn => "Zoomies",
             SettingsSection::Import => "Import",
+            SettingsSection::Usage => "Usage",
         }
     }
 }
@@ -715,6 +961,8 @@ fn settings_open_route(route: &str, remembered: SettingsSection) -> Option<Setti
 pub enum Route {
     Chat,
     PullRequests,
+    /// The "Needs you" queue.
+    Inbox,
     Settings(SettingsSection),
 }
 
@@ -871,6 +1119,7 @@ pub enum NavEntry {
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
     PullRequests,
+    Inbox,
     /// One pull request's detail view over the board, and the device whose
     /// `gh` reads it (`None` = this device).
     PullRequest {
@@ -1118,7 +1367,7 @@ pub(crate) fn chat_title_editor(
 const SIDEBAR_GLASS_FADE_BAND: f32 = 24.0;
 
 /// Target of the sidebar's "Star on GitHub" banner (same as the landing page).
-const GITHUB_REPO_URL: &str = "https://github.com/zeronsh/comet";
+const GITHUB_REPO_URL: &str = "https://github.com/ShriD5/godspeed-code";
 
 /// New-thread controls float over the tail of a top-anchored image hero. The
 /// hero reaches below the composer, giving its lower mask room to dissolve
@@ -1267,6 +1516,35 @@ struct PinnedSessionDragState {
     viewport_bottom: f32,
     generation: u64,
     autoscroll_active: bool,
+}
+
+/// Drag payload for reordering custom sections by their header.
+#[derive(Clone)]
+struct SidebarSectionDrag {
+    section_id: String,
+    profile_key: String,
+    /// The section order the drag started from.
+    ids: std::sync::Arc<Vec<String>>,
+}
+
+/// Live reorder of the custom sections. The lifted section rides under the
+/// pointer while its siblings slide between slots, as pinned rows do.
+struct SidebarSectionDragState {
+    payload: SidebarSectionDrag,
+    from: usize,
+    over: usize,
+    /// Natural slot heights at lift, shared by hit testing and displacement.
+    heights: Vec<f32>,
+    /// The first slot's top in the list's content coordinates.
+    top: f32,
+    /// The slots' left edge within the list, and their width.
+    left: f32,
+    width: f32,
+    /// The pointer's offset below the lifted section's top.
+    grab_y: f32,
+    pointer: Point<Pixels>,
+    siblings: std::collections::HashMap<String, SidebarSessionSlide>,
+    generation: u64,
 }
 
 type SidebarKeyedRow = (String, f32, AnyElement);
@@ -1484,11 +1762,11 @@ enum SplashPhase {
 const CHAT_RENAME_REVEAL_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Which list draws a chat's inline title editor: the sidebar's session row,
-/// or the side-chat row in the explorer's Chats footer.
+/// or the side-chat branch in the session card's lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatRenameSurface {
     Sidebar,
-    Explorer,
+    SessionCard,
 }
 
 /// A chat title edited in place on its row (double-click, or Rename in the
@@ -1599,7 +1877,8 @@ enum ShellEscapeOutcome {
 /// When the shell next has render-only clock pixels to repaint, as of `now`:
 /// every second while the selected chat is Working (the trailer's elapsed
 /// timer and its 7s flavour word), else the next wall-clock minute for
-/// relative "5m"/"2h" labels. State transitions (staleness, device presence,
+/// relative "5m"/"2h" labels, or a snooze ending sooner (its row returns to
+/// the active list). State transitions (staleness, device presence,
 /// send grace) arrive as AppState notifications instead — see
 /// [`AppState::watch_clock_transitions`]. Nothing else ticks: AwaitingInput
 /// and Errored show no clock, and the connection pill has no countdown (its
@@ -1612,8 +1891,16 @@ fn shell_clock_wake(state: &AppState, now: DateTime<Utc>) -> DateTime<Utc> {
     if working {
         return now + chrono::TimeDelta::seconds(1);
     }
-    DateTime::from_timestamp((now.timestamp().div_euclid(60) + 1) * 60, 0)
-        .unwrap_or(now + chrono::TimeDelta::minutes(1))
+    let next_minute = DateTime::from_timestamp((now.timestamp().div_euclid(60) + 1) * 60, 0)
+        .unwrap_or(now + chrono::TimeDelta::minutes(1));
+    state
+        .chats
+        .iter()
+        .filter_map(|chat| match chat.lifecycle.state {
+            zeron_proto::LifecycleState::Snoozed { until } if until > now => Some(until),
+            _ => None,
+        })
+        .fold(next_minute, DateTime::min)
 }
 
 /// A one-shot redraw timer, re-armed on every render for the view's next
@@ -1794,9 +2081,14 @@ fn local_work_phrase(chats: usize, spaces: usize) -> Option<String> {
     }
 }
 
-fn account_menu_action(scope: Option<WorkspaceScope>, flow: SyncFlow) -> Option<AccountMenuAction> {
+fn account_menu_action(
+    scope: Option<WorkspaceScope>,
+    flow: SyncFlow,
+    sync_available: bool,
+) -> Option<AccountMenuAction> {
     match scope {
         Some(WorkspaceScope::Local) => match flow {
+            SyncFlow::Idle if !sync_available => None,
             SyncFlow::Idle => Some(AccountMenuAction::EnableSync),
             SyncFlow::Enabling | SyncFlow::Canceling => Some(AccountMenuAction::SyncInProgress),
             SyncFlow::SwitchOffer { .. } | SyncFlow::RestartPending { .. } => {
@@ -1965,17 +2257,20 @@ fn exit_confirmation(ends_process: bool, confirmed: bool, running: usize) -> Opt
     (ends_process && !confirmed && running > 0).then_some(running)
 }
 
-/// Title and body of the quit confirmation for `running` live runs.
-fn exit_confirm_copy(running: usize) -> (String, &'static str) {
+/// Title and body of the quit confirmation for `running` live runs;
+/// `restart` words it for "Restart to update".
+fn exit_confirm_copy(running: usize, restart: bool) -> (String, &'static str) {
     let title = if running == 1 {
         "1 agent is running".to_owned()
     } else {
         format!("{running} agents are running")
     };
-    (
-        title,
-        "The engine runs inside Godspeed, so quitting stops them mid-turn.",
-    )
+    let body = if restart {
+        "The engine runs inside Godspeed, so restarting to update stops them mid-turn."
+    } else {
+        "The engine runs inside Godspeed, so quitting stops them mid-turn."
+    };
+    (title, body)
 }
 
 pub struct Shell {
@@ -2001,6 +2296,8 @@ pub struct Shell {
     voice_stage_selection: Option<String>,
     _voice_observation: gpui::Subscription,
     _voice_catalog: gpui::Subscription,
+    /// The session card's Usage rows read the accounts cache.
+    _accounts_cache: gpui::Subscription,
     /// Measured height of the bottom chrome stack (status strip + composer +
     /// terminal dock) the full-height transcript scrolls under. Paint-time
     /// measurement schedules another frame whenever this value changes.
@@ -2020,6 +2317,26 @@ pub struct Shell {
     /// expanded list ("Show more" reveals another page).
     pub(super) archived_open: bool,
     pub(super) archived_shown: usize,
+    /// The Snoozed and Settled shelves: collapsed by default (they hold what
+    /// the user put out of the way), session-transient, paged like Archived.
+    pub(super) snoozed_open: bool,
+    pub(super) snoozed_shown: usize,
+    pub(super) settled_open: bool,
+    pub(super) settled_shown: usize,
+    /// The last sidebar lifecycle action (settle, snooze, wake, mark unread),
+    /// kept for one undo.
+    lifecycle_undo: Option<thread_lifecycle::LifecycleUndo>,
+    /// Rows picked with Cmd/Shift-click for the bulk bar.
+    sidebar_selection: sidebar_selection::SidebarSelection,
+    /// The open chat when the selection was last reconciled: opening another
+    /// one clears the selection.
+    sidebar_selection_origin: Option<String>,
+    /// Held while the sidebar has keyboard focus, so Cmd+A selects rows.
+    sidebar_focus: FocusHandle,
+    /// The bulk bar's Snooze presets, open at this point.
+    bulk_snooze_menu: Option<Point<Pixels>>,
+    /// The Snooze submenu's typed-time field, while it is open.
+    snooze_custom: Option<thread_lifecycle::SnoozeCustom>,
     /// Ephemeral collapsed project/device sections, keyed by organization + id.
     pub(super) sidebar_collapsed_groups: std::collections::HashSet<String>,
     /// In-flight disclosure tweens, shared by device groups, Pinned and Archived.
@@ -2046,6 +2363,7 @@ pub struct Shell {
     right_plus: popover::Popup<()>,
     /// Host-owned project Actions cached per (device, space).
     project_actions: crate::project_actions::ProjectActionsController,
+    worktree_env: crate::worktree_env::WorktreeEnvController,
     /// Diff surfaces by id — each tab its own [`Changes`] viewer with its own
     /// scope/base pick and diff watch (multiple diff panels, user request).
     diffs: std::collections::HashMap<u64, Entity<Changes>>,
@@ -2080,9 +2398,16 @@ pub struct Shell {
     side_chats: std::collections::HashMap<u64, SideChatTab>,
     side_chat_seq: u64,
     side_chat_creating: bool,
+    /// One composer-only window per chat. The main shell remains the owner of
+    /// navigation; detached windows only mirror an individual conversation.
+    detached_session_windows:
+        std::collections::HashMap<String, gpui::WindowHandle<DetachedSessionWindow>>,
     browsers: std::collections::HashMap<u64, Entity<crate::browser::BrowserSurface>>,
     browser_subs: std::collections::HashMap<u64, Subscription>,
     browser_seq: u64,
+    /// The agent preview tools (`agent_preview`): each chat's agent tab,
+    /// tabs the user took back with Stop, and the driver attachment.
+    agent_previews: agent_preview::AgentPreviews,
     /// Pull request tabs in session panes, keyed like the other surfaces.
     chat_pull_requests: std::collections::HashMap<u64, chat_pull_requests::ChatPullRequest>,
     chat_pull_request_seq: u64,
@@ -2108,6 +2433,14 @@ pub struct Shell {
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
     pull_requests_page: Option<Entity<PullRequestsPage>>,
+    inbox_page: Option<Entity<crate::inbox::InboxPage>>,
+    inbox_page_sub: Option<Subscription>,
+    /// The full-window Mission Control board, while open.
+    mission_control: Option<mission_control_entry::MissionControlOverlay>,
+    /// Focus the inbox on its next render (entering the route).
+    inbox_focus_pending: bool,
+    /// The local engine's question timeouts, for the chat menu (loaded on use).
+    question_timeouts: Option<zeron_proto::attention::QuestionTimeoutSettings>,
     /// Opened pull requests, as tabs in a pane beside the board.
     pull_request_pane: pull_request_pane::PullRequestPane,
     /// A detail view a history step landed on, opened by the next render
@@ -2118,8 +2451,13 @@ pub struct Shell {
     devices_page: Option<Entity<DevicesPage>>,
     archived_page: Option<Entity<ArchivedPage>>,
     import_page: Option<Entity<ImportPage>>,
+    usage_page: Option<Entity<crate::usage_cockpit::UsagePage>>,
+    usage_page_sub: Option<Subscription>,
     agents_page: Option<Entity<AgentsPage>>,
     agents_page_sub: Option<Subscription>,
+    /// This engine's zoomies, live, for the sidebar section.
+    pub(super) zoomies_feed: Entity<crate::zoomies::ZoomiesFeed>,
+    _zoomies_observe: Subscription,
     appearance_page: Option<Entity<AppearancePage>>,
     files_settings_page: Option<Entity<FilesSettingsPage>>,
     notifications_page: Option<Entity<NotificationsPage>>,
@@ -2134,13 +2472,13 @@ pub struct Shell {
     chat_menu: popover::Popup<ChatMenuState>,
     /// The Copy submenu's hover grace, its painted bounds, and which side
     /// of the menu it opens on (the sidebar options menu's recipe).
-    chat_copy_intent: popover::HoverIntent<u8>,
-    chat_copy_bounds: Option<gpui::Bounds<Pixels>>,
-    chat_copy_left: bool,
+    chat_submenu_intent: popover::HoverIntent<u8>,
+    chat_submenu_bounds: Option<gpui::Bounds<Pixels>>,
+    chat_submenu_left: bool,
     /// The chat title being edited in place on its row.
     chat_rename: Option<ChatRename>,
-    /// Chat id awaiting delete confirmation.
-    delete_confirm: Option<String>,
+    delete_confirm: Option<delete_chat::DeleteChatConfirm>,
+    closed_tabs: closed_tabs::ClosedTabs,
     /// Global confirmation/error dialog for the Changes-pane trash action. The
     /// RPC task is retained separately so rerenders do not cancel it.
     discard_working_tree: Option<DiscardWorkingTreeFlow>,
@@ -2153,8 +2491,12 @@ pub struct Shell {
     /// Space-row context menu (dropdown rows): (space id, window position).
     space_menu: popover::Popup<(String, Point<Pixels>)>,
     rename_space_dialog: Option<RenameSpaceDialog>,
+    /// The "Add to <device>…" dialog (`add_to_device_ui`).
+    add_to_device: Option<add_to_device_ui::AddToDeviceDialog>,
     sidebar_section_migration: Option<(String, crate::state::EngineHandle)>,
     section_dialog: Option<sidebar_sections::SectionDialog>,
+    conductor_sheet: Option<conductor_ui::ConductorSheet>,
+    answer_popup: Option<conductor_ui::AnswerPopup>,
     section_menu: Option<(String, Point<Pixels>)>,
     section_header_hover: Option<String>,
     section_menu_focus: FocusHandle,
@@ -2167,6 +2509,8 @@ pub struct Shell {
     /// The New project palette's collapsed-breadcrumbs (`…`) menu.
     project_crumb_menu: popover::Popup<()>,
     command_palette: Option<command_palette::CommandPalette>,
+    /// Find in thread (⌘F), `Some` while its bar is open.
+    find_bar: Option<find_bar::FindBar>,
     /// The focus whose workspace search index was last warmed (see `search_warm`).
     search_warm: Option<search_warm::SearchWarm>,
     /// Per chat, the files opened in editor tabs, most recent first.
@@ -2190,6 +2534,10 @@ pub struct Shell {
     /// under a still pointer would otherwise never show its archive pill;
     /// while set, rows adopt the hover from a paint-time hit test instead.
     chat_hover_resync: bool,
+    /// The sidebar row whose hover card shows (or waits out its dwell).
+    session_hover_card: session_hover_card::SessionHoverCard,
+    /// Draws that card in gpui's tooltip layer.
+    session_card_view: Entity<session_hover_card::SessionCardView>,
     /// Scroll position of the sidebar lists region (drives its edge fades).
     sidebar_scroll: gpui::ScrollHandle,
     /// In-flight reorder for the pinned section only.
@@ -2197,6 +2545,9 @@ pub struct Shell {
     pinned_session_drag_generation: u64,
     sidebar_session_transfer: Option<SidebarSessionTransfer>,
     sidebar_session_return: Option<SidebarSessionReturn>,
+    sidebar_section_drag: Option<SidebarSectionDragState>,
+    /// Each custom section's painted bounds, measured every frame.
+    sidebar_section_bounds: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<Pixels>>>>,
     /// Pending pin intents are scoped to the active profile and engine attachment.
     sidebar_pin_write: Option<sidebar_pins::PendingSidebarPins>,
     sidebar_pin_write_generation: u64,
@@ -2210,7 +2561,7 @@ pub struct Shell {
     connectivity_notifications: crate::sound::ConnectivityNotificationState,
     /// Persistent across AppState observer callbacks so simultaneous session
     /// failures and connectivity degradation produce one attention sound.
-    attention_sound_gate: crate::sound::AttentionSoundGate,
+    sound_gate: crate::sound::SoundGate,
     /// `{device,harness,latest}` discoveries already delivered as a desktop
     /// banner during this viewport lifetime.
     harness_update_seen: std::collections::HashSet<String>,
@@ -2279,6 +2630,9 @@ pub struct Shell {
     session_info_tween: Option<WidthTween>,
     /// Whether the card showed last frame; a change starts the reveal tween.
     session_info_shown: bool,
+    /// The next frame lands the card without the tween: a switch between
+    /// two chats swaps the column under it.
+    session_info_snap: bool,
     /// The card opened over a transcript too narrow to show it beside.
     session_info_overlay: bool,
     /// Whether the card showed at the toggle's press (see
@@ -2289,6 +2643,10 @@ pub struct Shell {
     /// The room the transcript last held free for the docked card, eased
     /// back from as the card hides because the column stopped fitting it.
     session_info_last_reserve: f32,
+    /// The lanes card's folds and pages.
+    session_lanes: session_lanes::LaneState,
+    /// The branch diff behind the card's branch-row totals.
+    session_diffs: session_info::SessionDiffs,
     files_content_tween: Option<WidthTween>,
     /// The last tracked frame: its chat, the window fit, and for each of
     /// `[sidebar, surface host, Files]` the width painted and the width its
@@ -2382,6 +2740,8 @@ pub struct Shell {
     /// with missing or unmounted focus they go dead. Recover after handoffs
     /// settle, preserving focus on mounted controls.
     focus_sub: Option<Subscription>,
+    /// Logs every ⌘K that reaches GPUI's dispatch (see `log_palette_keystroke`).
+    palette_keystroke_log: Option<Subscription>,
     shortcut_focus: FocusHandle,
     navigation_focus: navigation_focus::NavigationFocus,
     /// Neutral shortcut target after clicking away from an input.
@@ -2439,6 +2799,10 @@ impl Shell {
             cx.observe_global::<crate::pickers::HarnessCatalogChanged>(|this: &mut Shell, cx| {
                 this.check_voice_codex(true, cx)
             });
+        let accounts_cache = cx
+            .observe_global::<crate::settings::accounts::AccountsSnapshotCache>(|_, cx| {
+                cx.notify()
+            });
         let links = Self::session_links(None, cx);
         transcript.update(cx, |transcript, _| {
             transcript.set_workspace_link_handler(links)
@@ -2451,6 +2815,26 @@ impl Shell {
                 ComposerEvent::WorkspaceCommand(command) => {
                     this.pending_workspace_command = Some(*command);
                     cx.notify();
+                }
+                ComposerEvent::AnnotationsChanged(numbers) => {
+                    let key = this.panel_key(cx);
+                    for surface in this.right_tabs.get(&key).into_iter().flatten() {
+                        if let RightSurface::Browser(id) = surface
+                            && let Some(browser) = this.browsers.get(id)
+                        {
+                            browser.read(cx).keep_markers(numbers);
+                        }
+                    }
+                }
+                ComposerEvent::AnnotationHovered(number) => {
+                    let key = this.panel_key(cx);
+                    for surface in this.right_tabs.get(&key).into_iter().flatten() {
+                        if let RightSurface::Browser(id) = surface
+                            && let Some(browser) = this.browsers.get(id)
+                        {
+                            browser.read(cx).focus_marker(*number);
+                        }
+                    }
                 }
                 ComposerEvent::NewThreadTransitionStarted => {
                     // Route observation drives the dock once selection commits.
@@ -2484,8 +2868,11 @@ impl Shell {
                         t.on_own_queued_send(chat_id.clone(), message_id.clone(), cx)
                     });
                 }
+                ComposerEvent::ZoomieCreated(created) => this.zoomie_created(created, cx),
             }
         });
+        let zoomies_feed = cx.new(|cx| crate::zoomies::ZoomiesFeed::new(state.clone(), cx));
+        let zoomies_observe = cx.observe(&zoomies_feed, |_, _, cx| cx.notify());
         // Spawn chips open their subagent's transcript as a right-pane tab.
         let transcript_events = cx.subscribe(&transcript, Self::on_transcript_event);
         let data_dir = boot.data_dir.clone();
@@ -2506,6 +2893,7 @@ impl Shell {
         let open_route = std::env::var("GODSPEED_OPEN_ROUTE").ok();
         let route = match open_route.as_deref() {
             Some("pull-requests") => Route::PullRequests,
+            Some("inbox") => Route::Inbox,
             Some(route) if route == "settings" || route.starts_with("settings/") => {
                 match settings_open_route(route, settings.settings_section) {
                     Some(section) => {
@@ -2548,6 +2936,7 @@ impl Shell {
         let nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::PullRequests => NavEntry::PullRequests,
+            Route::Inbox => NavEntry::Inbox,
             Route::Settings(section) => NavEntry::Settings(section),
         });
         // Parent notifications carry presentation changes (session status,
@@ -2577,6 +2966,7 @@ impl Shell {
             voice_stage_selection: None,
             _voice_observation: voice_observation,
             _voice_catalog: voice_catalog,
+            _accounts_cache: accounts_cache,
             // Seed with the compact composer stack's rough height so the
             // first frame's clearance isn't zero (the measure corrects it).
             bottom_stack: std::rc::Rc::new(std::cell::Cell::new(120.0)),
@@ -2587,6 +2977,16 @@ impl Shell {
             pinned_open: true,
             sessions_open: true,
             archived_shown: 0,
+            snoozed_open: false,
+            snoozed_shown: 0,
+            settled_open: false,
+            settled_shown: 0,
+            lifecycle_undo: None,
+            sidebar_selection: Default::default(),
+            sidebar_selection_origin: None,
+            sidebar_focus: cx.focus_handle(),
+            bulk_snooze_menu: None,
+            snooze_custom: None,
             sidebar_collapsed_groups: std::collections::HashSet::new(),
             sidebar_reveal_motions: std::collections::HashSet::new(),
             sidebar_disclosure_motion: std::collections::HashMap::new(),
@@ -2595,6 +2995,7 @@ impl Shell {
             right_terminal: None,
             right_plus: popover::Popup::default(),
             project_actions: crate::project_actions::ProjectActionsController::default(),
+            worktree_env: crate::worktree_env::WorktreeEnvController::default(),
             diffs: std::collections::HashMap::new(),
             files: std::collections::HashMap::new(),
             files_subs: std::collections::HashMap::new(),
@@ -2614,9 +3015,11 @@ impl Shell {
             side_chats: std::collections::HashMap::new(),
             side_chat_seq: 0,
             side_chat_creating: false,
+            detached_session_windows: std::collections::HashMap::new(),
             browsers: std::collections::HashMap::new(),
             browser_subs: std::collections::HashMap::new(),
             browser_seq: 0,
+            agent_previews: Default::default(),
             chat_pull_requests: std::collections::HashMap::new(),
             chat_pull_request_seq: 0,
             browser_context: crate::browser::BrowserContext::default(),
@@ -2637,14 +3040,23 @@ impl Shell {
             settings_return_route: Route::Chat,
             nav,
             pull_requests_page: None,
+            inbox_page: None,
+            inbox_page_sub: None,
+            mission_control: None,
+            inbox_focus_pending: false,
+            question_timeouts: None,
             pull_request_pane: Default::default(),
             pending_pull_request: None,
             pull_request_cache: Default::default(),
             devices_page: None,
             archived_page: None,
             import_page: None,
+            usage_page: None,
+            usage_page_sub: None,
             agents_page: None,
             agents_page_sub: None,
+            zoomies_feed,
+            _zoomies_observe: zoomies_observe,
             appearance_page: None,
             files_settings_page: None,
             notifications_page: None,
@@ -2656,18 +3068,22 @@ impl Shell {
             files_settings_sub: None,
             appearance_settings_sub: None,
             chat_menu: popover::Popup::default(),
-            chat_copy_intent: Default::default(),
-            chat_copy_bounds: None,
-            chat_copy_left: false,
+            chat_submenu_intent: Default::default(),
+            chat_submenu_bounds: None,
+            chat_submenu_left: false,
             chat_rename: None,
             delete_confirm: None,
+            closed_tabs: closed_tabs::ClosedTabs::default(),
             discard_working_tree: None,
             discard_working_tree_task: None,
             create_pull_request: None,
             space_menu: popover::Popup::default(),
             rename_space_dialog: None,
+            add_to_device: None,
             sidebar_section_migration: None,
             section_dialog: None,
+            conductor_sheet: None,
+            answer_popup: None,
             section_menu: None,
             section_header_hover: None,
             section_menu_focus: cx.focus_handle(),
@@ -2676,6 +3092,7 @@ impl Shell {
             add_space: None,
             project_crumb_menu: popover::Popup::default(),
             command_palette: None,
+            find_bar: None,
             search_warm: None,
             recent_files: std::collections::HashMap::new(),
             pending_workspace_command: None,
@@ -2687,18 +3104,25 @@ impl Shell {
             project_icons: Default::default(),
             chat_status_hover: None,
             chat_hover_resync: false,
+            session_hover_card: Default::default(),
+            session_card_view: {
+                let shell = cx.weak_entity();
+                cx.new(|_| session_hover_card::SessionCardView::new(shell))
+            },
             sidebar_scroll: gpui::ScrollHandle::new(),
             pinned_session_drag: None,
             pinned_session_drag_generation: 0,
             sidebar_session_transfer: None,
             sidebar_session_return: None,
+            sidebar_section_drag: None,
+            sidebar_section_bounds: Default::default(),
             sidebar_pin_write: None,
             sidebar_pin_write_generation: 0,
             sidebar_pin_write_notice: None,
             space_boot_applied: false,
             sound_prev: std::collections::HashMap::new(),
             connectivity_notifications: Default::default(),
-            attention_sound_gate: Default::default(),
+            sound_gate: Default::default(),
             harness_update_seen: std::collections::HashSet::new(),
             harness_update_banner_task: None,
             harness_update_devices: Default::default(),
@@ -2739,10 +3163,13 @@ impl Shell {
             files_tween: None,
             session_info_tween: None,
             session_info_shown: false,
+            session_info_snap: false,
             session_info_overlay: false,
             session_info_pressed_open: None,
             session_info_docked: false,
             session_info_last_reserve: 0.0,
+            session_lanes: session_lanes::LaneState::default(),
+            session_diffs: session_info::SessionDiffs::default(),
             files_content_tween: None,
             painted_columns: None,
             fit_exits: [None; 3],
@@ -2780,6 +3207,7 @@ impl Shell {
             splash,
             splash_task: None,
             focus_sub: None,
+            palette_keystroke_log: None,
             shortcut_focus: cx.focus_handle(),
             navigation_focus: navigation_focus::NavigationFocus::new(cx),
             unfocused: cx.focus_handle(),
@@ -2859,8 +3287,17 @@ impl Shell {
             self.voice.update(cx, |voice, cx| voice.cancel(cx));
         }
         self.prune_file_explorers(cx);
+        self.reconcile_sidebar_selection(cx);
+        self.take_add_to_device_request(state, cx);
         self.refresh_harness_update_watch(cx);
         self.sync_search_warm(cx);
+        let chat_ids = state
+            .read(cx)
+            .chats
+            .iter()
+            .map(|chat| chat.id.clone())
+            .collect::<Vec<_>>();
+        self.close_deleted_detached_sessions(&chat_ids, cx);
         if state.read(cx).engine().is_none() {
             self.side_chats.clear();
             self.side_chat_creating = false;
@@ -2907,9 +3344,7 @@ impl Shell {
             self.debug_dialog = None;
             match which.as_str() {
                 "rename" => self.open_rename_chat(first, cx),
-                "delete" => {
-                    self.delete_confirm = Some(first);
-                }
+                "delete" => self.request_delete_chat(first, cx),
                 _ => {}
             }
         }
@@ -2955,6 +3390,7 @@ impl Shell {
                     status: None,
                     continuation_of: None,
                     duration_ms: None,
+                    turn_stats: None,
                 };
                 state.update(cx, |s, cx| {
                     s.push_echo(&chat_id, echo);
@@ -3021,11 +3457,10 @@ impl Shell {
                     && let Some(sound) = status.sound_since(&prev, send_pending)
                 {
                     if self.settings.session_sound_enabled(sound) {
-                        let should_play = sound != crate::sound::Sound::Attention
-                            || self
-                                .attention_sound_gate
-                                .should_play(std::time::Instant::now());
-                        if should_play {
+                        if self
+                            .sound_gate
+                            .should_play(sound, std::time::Instant::now())
+                        {
                             crate::sound::play(sound);
                         }
                     }
@@ -3052,8 +3487,8 @@ impl Shell {
             ) {
                 if self.settings.session_sound_enabled(sound)
                     && self
-                        .attention_sound_gate
-                        .should_play(std::time::Instant::now())
+                        .sound_gate
+                        .should_play(sound, std::time::Instant::now())
                 {
                     crate::sound::play(sound);
                 }
@@ -3213,6 +3648,10 @@ impl Shell {
                 self.panels
                     .update(&self.active_chat, |panels| panels.right_expanded = expanded);
             }
+            // The session card lands with the destination's panels rather
+            // than fading over its transcript. To or from the new-chat
+            // canvas it still eases, with the transcript's own entrance.
+            self.session_info_snap = !self.active_chat.is_empty() && !selected.is_empty();
             self.active_chat = selected;
             // Route history: a chat switch is a navigation. The very first
             // selection off the untouched boot canvas REPLACES that entry —
@@ -3365,6 +3804,7 @@ impl Shell {
         }
         let from = self.sidebar_now();
         let before = self.painted_panels(cx);
+        self.session_hover_card.dismiss();
         self.sidebar_edge_bounce = None;
         self.sidebar_resize_edge = None;
         self.pane_resize_active = None;
@@ -3870,13 +4310,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> crate::markdown::render::LinkOutcome {
         use crate::markdown::render::{LinkAction, LinkOutcome};
+        use crate::settings::PullRequestDestination;
         let Some(source) = activation.source_session.clone() else {
             return LinkOutcome::Rejected;
         };
         let from_main = !self.active_chat.is_empty()
             && source == self.active_chat
             && self.state.read(cx).selected_chat.as_deref() == Some(self.active_chat.as_str());
-        if !from_main && !self.side_chat_open_here(&source, cx) {
+        if !from_main
+            && !self.side_chat_open_here(&source, cx)
+            && !self.detached_chat_open(&source, cx)
+        {
             return LinkOutcome::Rejected;
         }
         if activation.target.navigation.is_err() {
@@ -3894,31 +4338,37 @@ impl Shell {
                 LinkOutcome::Rejected
             };
         }
-        // A pull request link opens Godspeed's own view in this session's pane,
-        // unless Settings sends pull requests to the browser.
-        if matches!(
-            activation.action,
-            LinkAction::Primary | LinkAction::Internal
-        ) && crate::pull_request_detail::opens_natively(cx)
-            && self.chat_pull_requests_available()
-            && let Some(url) = activation
-                .target
-                .navigation
-                .as_deref()
-                .ok()
-                .and_then(crate::pull_request_detail::pull_request_link)
-        {
-            let target = self.chat_pull_request_device(None, cx);
-            self.open_chat_pull_request(url, target, window, cx);
-            return LinkOutcome::Internal;
-        }
+        let settings = crate::settings::current(cx);
+        let pull_request = activation
+            .target
+            .navigation
+            .as_deref()
+            .ok()
+            .and_then(crate::pull_request_detail::pull_request_link);
         let mut resolved = activation.clone();
         if resolved.action == LinkAction::Primary {
-            resolved.action = if crate::settings::current(cx).open_web_links_in_zeron {
+            // "Open links in Godspeed" decides whether a click stays in Godspeed;
+            // a pull request leaves too when Settings sends pull requests to
+            // the default browser.
+            resolved.action = if settings.open_web_links_in_zeron
+                && !(pull_request.is_some()
+                    && settings.pull_request_destination == PullRequestDestination::External)
+            {
                 LinkAction::Internal
             } else {
                 LinkAction::External
             };
+        }
+        // A pull request that stays opens Godspeed's own view in this session's
+        // pane when Settings asks for it, else a Browser tab like any link.
+        if resolved.action == LinkAction::Internal
+            && settings.pull_request_destination == PullRequestDestination::Native
+            && self.chat_pull_requests_available()
+            && let Some(url) = pull_request
+        {
+            let target = self.chat_pull_request_device(None, cx);
+            self.open_chat_pull_request(url, target, window, cx);
+            return LinkOutcome::Internal;
         }
         let outcome = resolved.web_outcome(cfg!(any(target_os = "macos", target_os = "linux", windows)));
         if outcome == LinkOutcome::Internal {
@@ -3967,11 +4417,33 @@ impl Shell {
         if self.active_chat.is_empty() {
             return;
         }
+        let chat_id = self.active_chat.clone();
+        self.add_browser_surface_for(&chat_id, url, true, false, window, cx);
+    }
+
+    /// A browser tab in `chat_id`'s right pane. `activate` selects it in the
+    /// visible pane (the active chat); otherwise it becomes that chat's
+    /// selected tab for when the user switches there. `agent` marks it the
+    /// chat's agent preview tab: it loads without taking keyboard focus.
+    fn add_browser_surface_for(
+        &mut self,
+        chat_id: &str,
+        url: Option<String>,
+        activate: bool,
+        agent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         self.sync_browser_profile(cx);
-        let key = self.panel_key(cx);
+        let key = chat_id.to_owned();
         let remote = {
             let state = self.state.read(cx);
-            state.selected_chat_row().is_some_and(|chat| {
+            let chat = if chat_id == self.active_chat {
+                state.selected_chat_row()
+            } else {
+                state.chats.iter().find(|chat| chat.id == chat_id)
+            };
+            chat.is_some_and(|chat| {
                 Some(chat.device_id.as_str()) != state.local_device_id.as_deref()
             })
         };
@@ -3981,7 +4453,7 @@ impl Shell {
             crate::browser::BrowserSurface::new(self.browser_context.clone(), remote, window, cx)
         });
         if let Some(handle) = self.state.read(cx).engine().cloned() {
-            let chat_id = self.active_chat.clone();
+            let chat_id = chat_id.to_owned();
             browser.update(cx, |browser, cx| {
                 browser.watch_previews(handle, chat_id, cx)
             });
@@ -4001,22 +4473,55 @@ impl Shell {
                 crate::browser::BrowserEvent::Close => {
                     this.close_right_surface(RightSurface::Browser(id), window, cx)
                 }
+                crate::browser::BrowserEvent::AgentStopped => this.agent_preview_stopped(id, cx),
+                crate::browser::BrowserEvent::Annotation {
+                    annotation,
+                    marker,
+                    last,
+                } => {
+                    // Only the session that owns this tab receives its picks.
+                    if this.panel_key(cx) == owner {
+                        let annotation = annotation.clone();
+                        let last = *last;
+                        if last && let Some(browser) = this.browsers.get(&id) {
+                            browser.read(cx).release_keyboard();
+                        }
+                        let number = this.composer.update(cx, |composer, cx| {
+                            composer.add_browser_annotation(annotation, last, window, cx)
+                        });
+                        if let (Some(number), Some(browser)) = (number, this.browsers.get(&id)) {
+                            browser.read(cx).label_marker(*marker, number);
+                        }
+                    }
+                }
             }
         });
         self.browsers.insert(id, browser.clone());
         self.browser_subs.insert(id, sub);
         self.right_tabs
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .push(RightSurface::Browser(id));
-        self.set_right_active(RightSurface::Browser(id), cx);
+        if activate {
+            self.set_right_active(RightSurface::Browser(id), cx);
+        } else {
+            self.panels.update(&key, |panel| {
+                panel.right_active = RightSurface::Browser(id);
+                panel.changes_open = true;
+            });
+        }
         browser.update(cx, |browser, cx| {
-            if let Some(url) = url {
-                browser.navigate(&url, window, cx);
-            } else {
-                browser.focus_address(window, cx);
+            if agent {
+                browser.mark_agent_tab(cx);
+            }
+            match url {
+                Some(url) if agent => browser.navigate_quietly(&url, window, cx),
+                Some(url) => browser.navigate(&url, window, cx),
+                None if !agent => browser.focus_address(window, cx),
+                None => {}
             }
         });
+        id
     }
 
     /// The picker's Diffs card / the `+` menu's Diff row: every click opens a
@@ -4024,6 +4529,17 @@ impl Shell {
     /// panels, user request).
     fn add_diff_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let changes = cx.new(|cx| Changes::new(self.state.clone(), cx));
+        self.register_diff_surface(changes, window, cx);
+    }
+
+    /// A Diff tab opened on *Branch changes* (the session card's totals),
+    /// opening the pane when it is closed.
+    fn add_branch_diff_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_chat.is_empty() {
+            return;
+        }
+        self.set_surfaces_open(true, cx);
+        let changes = cx.new(|cx| Changes::for_branch(self.state.clone(), cx));
         self.register_diff_surface(changes, window, cx);
     }
 
@@ -4043,6 +4559,10 @@ impl Shell {
             .values()
             .find(|side| side.state.read(cx).selected_chat.as_deref() == Some(chat_id))
             .map(|side| (chat_id.to_owned(), side.state.clone()))
+            .or_else(|| {
+                self.detached_chat_state(chat_id, cx)
+                    .map(|state| (chat_id.to_owned(), state))
+            })
     }
 
     /// Open or focus the editor for `path` owned by `owner` (chat id + the
@@ -4165,14 +4685,6 @@ impl Shell {
                     FilesEvent::CloseReady => {
                         this.on_file_close_ready(RightSurface::File(id), &event_panel_key, cx)
                     }
-                    // Footer rows exist on the explorer only; an editor
-                    // surface never emits them.
-                    FilesEvent::OpenSubagent { .. }
-                    | FilesEvent::OpenChildChat(_)
-                    | FilesEvent::RenameChildChat(_)
-                    | FilesEvent::ChildChatContextMenu { .. }
-                    | FilesEvent::NewChildChat
-                    | FilesEvent::ForkChat => {}
                     FilesEvent::CloseCancelled => {
                         this.cancel_file_close(RightSurface::File(id), cx)
                     }
@@ -4389,6 +4901,10 @@ impl Shell {
                     cx,
                 );
             }
+            TranscriptEvent::OpenChat { chat_id } => self.open_chat(chat_id.clone(), cx),
+            TranscriptEvent::AnswerAttention { item_id } => {
+                self.open_answer_popup(item_id.clone(), cx);
+            }
         }
     }
 
@@ -4597,6 +5113,7 @@ impl Shell {
             }
             return;
         }
+        self.remember_closed_surface(surface, &key, cx);
         if let Some(tabs) = self.right_tabs.get_mut(&key) {
             tabs.retain(|s| *s != surface);
         }
@@ -4769,8 +5286,11 @@ impl Shell {
             // window (the Dock reopens one); elsewhere gpui quits when the
             // last window closes.
             PendingExit::CloseWindow => !cfg!(target_os = "macos") && cx.windows().len() <= 1,
-            // Both are explicit choices made in their own flows.
-            PendingExit::RuntimeChange | PendingExit::InstallUpdate(_) => false,
+            // An explicit choice made in its own flow.
+            PendingExit::RuntimeChange => false,
+            // "Restart to update" quits this process (and its embedded
+            // engine) just like Quit, so live runs must be confirmed too.
+            PendingExit::InstallUpdate(_) => true,
         };
         let running = self.state.read(cx).runs_ended_by_exit(Utc::now());
         exit_confirmation(ends_process, self.exit_confirmed, running)
@@ -4806,9 +5326,10 @@ impl Shell {
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (_, running) = self.exit_confirm.as_ref()?;
+        let (action, running) = self.exit_confirm.as_ref()?;
+        let restart = matches!(action, PendingExit::InstallUpdate(_));
         let theme = Theme::of(cx).clone();
-        let (title, body) = exit_confirm_copy(*running);
+        let (title, body) = exit_confirm_copy(*running, restart);
         let card = popover::dialog_card(&theme)
             .child(popover::dialog_title(&theme, &title))
             .child(div().mt(px(6.0)).child(popover::dialog_body(&theme, body)))
@@ -4825,7 +5346,7 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_exit(cx))),
                     )
                     .child(
-                        popover::btn_primary(&theme, "Quit")
+                        popover::btn_primary(&theme, if restart { "Restart" } else { "Quit" })
                             .id("exit-confirm-quit")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.confirm_exit(window, cx)),
@@ -4878,6 +5399,7 @@ impl Shell {
         panel_key: &str,
         cx: &mut Context<Self>,
     ) {
+        self.remember_closed_surface(surface, panel_key, cx);
         if let Some(tabs) = self.right_tabs.get_mut(panel_key) {
             tabs.retain(|candidate| *candidate != surface);
         }
@@ -5137,6 +5659,9 @@ impl Shell {
 
     fn set_route(&mut self, route: Route, cx: &mut Context<Self>) {
         self.command_palette = None;
+        if route != self.route {
+            self.clear_sidebar_selection(cx);
+        }
         let was_pull_requests = matches!(self.route, Route::PullRequests);
         let will_show_pull_requests = matches!(route, Route::PullRequests);
         if was_pull_requests && !will_show_pull_requests {
@@ -5162,7 +5687,8 @@ impl Shell {
 
     /// Close the session-row context menu through the exit animation.
     fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
-        self.chat_copy_intent.reset();
+        self.chat_submenu_intent.reset();
+        self.snooze_custom = None;
         if self.chat_menu.begin_close() {
             popover::reap_popup(cx, |shell: &mut Self| &mut shell.chat_menu);
             cx.notify();
@@ -5182,26 +5708,22 @@ impl Shell {
         crate::toast::show(cx, kind, message);
     }
 
-    fn set_chat_copy_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        let page = if open {
-            ChatMenuPage::Copy
-        } else {
-            ChatMenuPage::Root
-        };
+    fn set_chat_submenu(&mut self, page: ChatMenuPage, cx: &mut Context<Self>) {
         if let Some(menu) = self.chat_menu.open_mut()
             && menu.page != page
         {
             menu.page = page;
-            if !open {
-                self.chat_copy_bounds = None;
+            self.chat_submenu_bounds = None;
+            if page != ChatMenuPage::Snooze {
+                self.snooze_custom = None;
             }
             cx.notify();
         }
     }
 
-    /// Pointer intent over a chat-menu row: hovering Copy opens its submenu,
-    /// any other row closes it — after a grace while the pointer is heading
-    /// into the open submenu.
+    /// Pointer intent over a chat-menu row: hovering Copy or Snooze opens its
+    /// submenu, any other row closes it — after a grace while the pointer is
+    /// heading into the open submenu.
     fn hover_chat_menu_row(
         &mut self,
         key: u8,
@@ -5209,33 +5731,28 @@ impl Shell {
         moved: bool,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .chat_menu
-            .as_open()
-            .filter(|menu| menu.page == ChatMenuPage::Copy)
-            .map(|_| CHAT_MENU_ROW_COPY);
-        let (bounds, left) = (self.chat_copy_bounds, self.chat_copy_left);
+        let current = self.chat_menu.as_open().and_then(|menu| menu.page.row());
+        let (bounds, left) = (self.chat_submenu_bounds, self.chat_submenu_left);
         let action = if moved {
-            self.chat_copy_intent
+            self.chat_submenu_intent
                 .moved(current.as_ref(), &key, pointer, bounds, left)
         } else {
-            self.chat_copy_intent
+            self.chat_submenu_intent
                 .enter(current.as_ref(), &key, pointer, bounds, left)
         };
         match action {
             popover::HoverAction::None => {}
             popover::HoverAction::Open => {
-                self.set_chat_copy_open(key == CHAT_MENU_ROW_COPY, cx);
-                self.chat_copy_intent.record_origin(pointer);
+                self.set_chat_submenu(ChatMenuPage::for_row(key), cx);
+                self.chat_submenu_intent.record_origin(pointer);
             }
             popover::HoverAction::Defer => {
-                self.chat_copy_intent.defer(cx, move |this, cx| {
-                    if this.chat_menu.is_open()
-                        && this.chat_copy_intent.pending() == Some(&key)
+                self.chat_submenu_intent.defer(cx, move |this, cx| {
+                    if this.chat_menu.is_open() && this.chat_submenu_intent.pending() == Some(&key)
                     {
-                        this.chat_copy_intent.cancel();
-                        this.set_chat_copy_open(key == CHAT_MENU_ROW_COPY, cx);
-                        this.chat_copy_intent.record_origin(pointer);
+                        this.chat_submenu_intent.cancel();
+                        this.set_chat_submenu(ChatMenuPage::for_row(key), cx);
+                        this.chat_submenu_intent.record_origin(pointer);
                     }
                 });
             }
@@ -5256,7 +5773,7 @@ impl Shell {
                 if *hovered {
                     this.hover_chat_menu_row(key, window.mouse_position(), false, cx);
                 } else {
-                    this.chat_copy_intent.leave(&key);
+                    this.chat_submenu_intent.leave(&key);
                 }
             }))
             .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
@@ -5266,76 +5783,93 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The chat menu's Copy row: opens its submenu beside the menu on hover
-    /// (or click), on whichever side has room.
-    fn render_chat_copy_trigger(
+    /// A chat-menu row that opens its submenu (Copy, Snooze) beside the menu
+    /// on hover or click, on whichever side has room.
+    fn render_chat_submenu_trigger(
         &mut self,
         chat_id: &str,
-        open: bool,
+        page: ChatMenuPage,
+        glyph: &'static str,
+        label: &'static str,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let open = self.chat_menu.get().is_some_and(|menu| menu.page == page);
+        let slug = label.to_lowercase();
         let entity = cx.entity().downgrade();
         let exit_entity = entity.clone();
-        let mut row = popover::menu_row_nav(theme, open, false, format!("chat-menu-copy-{chat_id}"))
-            .id("chat-menu-copy")
-            .relative()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.chat_copy_intent.reset();
-                this.set_chat_copy_open(true, cx);
-                cx.stop_propagation();
-            }))
-            .child(icon(icons::COPY).size(px(16.0)).text_color(theme.text_muted))
-            .child(div().flex_1().child(SharedString::from("Copy")))
-            .child(
-                icon(icons::ALT_ARROW_RIGHT)
-                    .size(px(14.0))
-                    .text_color(theme.text_muted),
-            )
-            .child(
-                gpui::canvas(
-                    move |bounds, window, cx| {
-                        let left = bounds.right() + px(244.0) > window.viewport_size().width;
-                        let _ = entity.update(cx, |this, cx| {
-                            if this.chat_copy_left != left {
-                                this.chat_copy_left = left;
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |trigger, _, window, _| {
-                        if !open {
-                            return;
-                        }
-                        // Leaving the trigger anywhere but toward the submenu
-                        // closes it, as in the sidebar options menu.
-                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
-                            if phase != gpui::DispatchPhase::Bubble {
+        let mut row =
+            popover::menu_row_nav(theme, open, false, format!("chat-menu-{slug}-{chat_id}"))
+                .id(SharedString::from(format!("chat-menu-{slug}")))
+                .relative()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.chat_submenu_intent.reset();
+                    this.set_chat_submenu(page, cx);
+                    cx.stop_propagation();
+                }))
+                .child(icon(glyph).size(px(16.0)).text_color(theme.text_muted))
+                .child(div().flex_1().child(SharedString::from(label)))
+                .child(
+                    icon(icons::ALT_ARROW_RIGHT)
+                        .size(px(14.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    gpui::canvas(
+                        move |bounds, window, cx| {
+                            let left = bounds.right() + px(244.0) > window.viewport_size().width;
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.chat_submenu_left != left {
+                                    this.chat_submenu_left = left;
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        move |trigger, _, window, _| {
+                            if !open {
                                 return;
                             }
-                            let _ = exit_entity.update(cx, |this, cx| {
-                                let (bounds, left) = (this.chat_copy_bounds, this.chat_copy_left);
-                                if this
-                                    .chat_copy_intent
-                                    .contains_pointer(trigger, bounds, event.position, left)
-                                {
-                                    return;
-                                }
-                                this.chat_copy_intent.reset();
-                                this.set_chat_copy_open(false, cx);
-                            });
-                        });
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+                            // Leaving the trigger anywhere but toward the submenu
+                            // closes it, as in the sidebar options menu.
+                            window.on_mouse_event(
+                                move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                                    if phase != gpui::DispatchPhase::Bubble {
+                                        return;
+                                    }
+                                    let _ = exit_entity.update(cx, |this, cx| {
+                                        let (bounds, left) =
+                                            (this.chat_submenu_bounds, this.chat_submenu_left);
+                                        if this.chat_submenu_intent.contains_pointer(
+                                            trigger,
+                                            bounds,
+                                            event.position,
+                                            left,
+                                        ) || this.snooze_custom.is_some()
+                                        {
+                                            return;
+                                        }
+                                        this.chat_submenu_intent.reset();
+                                        this.set_chat_submenu(ChatMenuPage::Root, cx);
+                                    });
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
         if open {
-            let submenu = self.render_chat_copy_submenu(chat_id, theme, cx);
+            let submenu = match page {
+                ChatMenuPage::Snooze => self.render_snooze_submenu(chat_id, theme, cx),
+                ChatMenuPage::QuestionTimeout => {
+                    self.render_question_timeout_submenu(chat_id, theme, cx)
+                }
+                _ => self.render_chat_copy_submenu(chat_id, theme, cx),
+            };
             row = row.child(popover::nested_menu(
-                format!("chat-copy-submenu-{chat_id}"),
+                format!("chat-{slug}-submenu-{chat_id}"),
                 submenu,
-                self.chat_copy_left,
+                self.chat_submenu_left,
             ));
         }
         row.into_any_element()
@@ -5406,7 +5940,8 @@ impl Shell {
             .child(
                 gpui::canvas(
                     move |bounds, _, cx| {
-                        let _ = entity.update(cx, |this, _| this.chat_copy_bounds = Some(bounds));
+                        let _ =
+                            entity.update(cx, |this, _| this.chat_submenu_bounds = Some(bounds));
                     },
                     |_, _, _, _| {},
                 )
@@ -5530,6 +6065,11 @@ impl Shell {
         // CLIs are installed, so installing one shows up on the next open.
         if section == SettingsSection::Harnesses {
             self.harnesses_page = None;
+        }
+        // Each visit is a fresh look: the page forces one usage probe.
+        if section == SettingsSection::Usage {
+            self.usage_page = None;
+            self.usage_page_sub = None;
         }
         if !matches!(self.route, Route::Settings(_)) {
             self.settings_focus_pending = true;
@@ -5688,6 +6228,7 @@ impl Shell {
                 self.enter_pull_requests_route(cx);
                 self.dismiss_pull_request_detail(cx);
             }
+            NavEntry::Inbox => self.enter_inbox_route(cx),
             NavEntry::PullRequest { url, device } => {
                 self.enter_pull_requests_route(cx);
                 // The detail view needs the window; the next render opens it.
@@ -5973,25 +6514,28 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
-            SettingsSection::AlwaysOn => {
-                if self.agents_page.is_none() {
+            SettingsSection::Usage => {
+                if self.usage_page.is_none() {
                     let state = self.state.clone();
-                    let page = cx.new(|cx| AgentsPage::new(state, cx));
-                    self.agents_page_sub = Some(cx.subscribe(
+                    let page = cx.new(|cx| crate::usage_cockpit::UsagePage::new(state, cx));
+                    self.usage_page_sub = Some(cx.subscribe(
                         &page,
-                        |this: &mut Shell, _, event: &AgentsPageEvent, cx| match event {
-                            AgentsPageEvent::OpenChat(chat_id) => {
-                                this.open_chat(chat_id.clone(), cx);
+                        |this: &mut Shell, _, event: &crate::usage_cockpit::UsagePageEvent, cx| {
+                            match event {
+                                crate::usage_cockpit::UsagePageEvent::OpenChat(chat_id) => {
+                                    this.open_chat(chat_id.clone(), cx);
+                                }
                             }
                         },
                     ));
-                    self.agents_page = Some(page);
+                    self.usage_page = Some(page);
                 }
-                match &self.agents_page {
+                match &self.usage_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
             }
+            SettingsSection::AlwaysOn => self.agents_page(cx).into_any_element(),
         }
     }
 
@@ -6016,7 +6560,7 @@ impl Shell {
     }
 
     /// Start editing `chat_id`'s title in place on its row: the sidebar's
-    /// session row, or — for a side chat — its row under the file tree.
+    /// session row, or — for a side chat — its branch in the session card.
     fn open_rename_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.close_chat_menu(cx);
         if self.chat_rename.is_some() {
@@ -6038,28 +6582,27 @@ impl Shell {
         else {
             return;
         };
-        // The sidebar lists only top-level chats; side chats live in the
-        // explorer's Chats footer. Either way the row must be on screen
-        // first: a field on a hidden row would take keystrokes unseen.
+        // The sidebar lists only top-level chats; side chats ride the
+        // session card's lanes. Either way the row must be on screen first:
+        // a field on a hidden row would take keystrokes unseen.
         let surface = if parent.is_some() {
-            ChatRenameSurface::Explorer
+            ChatRenameSurface::SessionCard
         } else {
             ChatRenameSurface::Sidebar
         };
         let revealed = match surface {
             ChatRenameSurface::Sidebar => self.reveal_sidebar_chat(&chat_id, cx),
-            // The footer lists the open chat's live side chats; it reveals
-            // the row itself once handed the rename.
-            ChatRenameSurface::Explorer => {
+            // The lanes list the open chat's live side chats: show the card
+            // and page its lane to the branch.
+            ChatRenameSurface::SessionCard => {
                 !archived
                     && parent.as_deref() == Some(self.active_chat.as_str())
-                    && self.files_panel_open(cx)
-                    && self.files.contains_key(&self.panel_key(cx))
+                    && self.reveal_session_lane_chat(&chat_id, cx)
             }
         };
         if !revealed {
             // The sidebar explains its own refusals.
-            if surface == ChatRenameSurface::Explorer {
+            if surface == ChatRenameSurface::SessionCard {
                 self.show_notice(crate::toast::ToastKind::Error, "Open this side chat's parent to rename it", cx);
             }
             cx.notify();
@@ -6099,7 +6642,6 @@ impl Shell {
             _events: events,
             _blur: None,
         });
-        self.sync_explorer_chat_rename(cx);
         cx.notify();
     }
 
@@ -6124,7 +6666,6 @@ impl Shell {
         let Some(rename) = self.chat_rename.take() else {
             return;
         };
-        self.sync_explorer_chat_rename(cx);
         let title = rename.input.read(cx).text().trim().to_string();
         let unchanged = self
             .state
@@ -6140,18 +6681,6 @@ impl Shell {
             );
         }
         cx.notify();
-    }
-
-    /// Hand the explorer footers the side-chat rename to draw (or clear it).
-    fn sync_explorer_chat_rename(&mut self, cx: &mut Context<Self>) {
-        let rename = self
-            .chat_rename
-            .as_ref()
-            .filter(|rename| rename.surface == ChatRenameSurface::Explorer)
-            .map(|rename| (rename.chat_id.clone(), rename.input.clone()));
-        for files in self.files.values() {
-            files.update(cx, |files, cx| files.set_chat_rename(rename.clone(), cx));
-        }
     }
 
     /// Scroll the sidebar so the renamed row (painted at `row`) clears the
@@ -6399,6 +6928,16 @@ impl Shell {
     /// The Archive session shortcut. With no chat open, or with an already
     /// archived one, it does nothing — the shortcut archives, it never
     /// unarchives.
+    /// Ask the engine for a new title from the chat's conversation; the
+    /// sidebar row updates when it lands.
+    fn regenerate_chat_title(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        self.close_chat_menu(cx);
+        self.mutate(
+            serde_json::json!({ "op": "regenerateChatTitle", "chatId": chat_id }),
+            cx,
+        );
+    }
+
     fn archive_selected_chat(&mut self, cx: &mut Context<Self>) {
         let Some(chat_id) = self
             .state
@@ -6437,6 +6976,14 @@ impl Shell {
         self.open_chat(chat_id, cx);
     }
 
+    /// The effort shortcuts: one stop along the composer model's effort.
+    fn step_effort(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if matches!(self.route, Route::Chat) && !self.overlay_owns_keyboard(cx) {
+            let pickers = self.composer.read(cx).pickers().clone();
+            pickers.update(cx, |pickers, cx| pickers.step_effort(delta, cx));
+        }
+    }
+
     /// Whether an overlay that owns the keyboard is up — the add-space
     /// palette or a composer picker popover (model selector, traits, repo,
     /// branch…). Session-nav shortcuts (cycle/jump/archive) go quiet
@@ -6447,8 +6994,11 @@ impl Shell {
     /// the keys it records before they can dispatch.
     pub(super) fn overlay_owns_keyboard(&self, cx: &App) -> bool {
         self.command_palette.is_some()
+            || self.mission_control.is_some()
             || self.voice.read(cx).stage_open
             || self.section_dialog.is_some()
+            || self.conductor_sheet.is_some()
+            || self.answer_popup.is_some()
             || self.section_menu.is_some()
             || self.add_space.is_some()
             || self.composer.read(cx).pickers().read(cx).is_open()
@@ -6497,7 +7047,15 @@ impl Shell {
     }
 
     fn delete_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
-        self.delete_confirm = None;
+        self.mutate(
+            serde_json::json!({ "op": "deleteChat", "chatId": chat_id }),
+            cx,
+        );
+        self.forget_deleted_chat(chat_id, cx);
+    }
+
+    fn forget_deleted_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        self.sidebar_selection.retain(|id| id != chat_id);
         if let Some(tabs) = self.right_tabs.get(&chat_id) {
             for surface in tabs {
                 if let RightSurface::Browser(id) = surface {
@@ -6516,10 +7074,6 @@ impl Shell {
         }
         self.composer
             .update(cx, |composer, cx| composer.purge_chat(&chat_id, cx));
-        self.mutate(
-            serde_json::json!({ "op": "deleteChat", "chatId": chat_id }),
-            cx,
-        );
         cx.notify();
     }
 
@@ -7361,7 +7915,7 @@ impl Shell {
             // text below from counting as hovered: a press meant to drag the
             // window also anchored a markdown selection there, and the
             // window move then dragged that selection out, auto-scrolling
-            // the transcript (Zeron #431). Presses stop at the strip; the
+            // the transcript (Godspeed #431). Presses stop at the strip; the
             // wheel still reaches the list beneath. The strip's own children
             // (tabs, buttons) paint above it and stay clickable.
             .block_mouse_except_scroll()
@@ -7563,8 +8117,11 @@ impl Shell {
             ),
         ) + CLUSTER_BUTTONS_WIDTH
             + TITLEBAR_ACTION_SLOT_WIDTH * self.titlebar_plus_alpha(cx);
-        let left = (sidebar - Theme::SPACE_SM - 24.0).max(cluster_end + TITLEBAR_GROUP_GAP);
+        // Search (threads and their messages), then the view options.
+        let left = (sidebar - Theme::SPACE_SM - 24.0 * 2.0 - 4.0)
+            .max(cluster_end + TITLEBAR_GROUP_GAP);
         let theme = Theme::of(cx).clone();
+        let search = self.render_sidebar_search_trigger(&theme, cx);
         let trigger = self.render_sidebar_view_trigger(&theme, cx);
         Some(
             div()
@@ -7575,7 +8132,9 @@ impl Shell {
                 .pt(px(Theme::TITLEBAR_TOP_PAD))
                 .flex()
                 .items_center()
+                .gap(px(4.0))
                 .opacity(reveal)
+                .child(search)
                 .child(trigger)
                 .into_any_element(),
         )
@@ -7733,6 +8292,7 @@ impl Shell {
                     match button {
                         gpui::WindowButton::Minimize => linux_caption_button(
                             "window-minimize",
+                            "Minimize",
                             icons::WINDOW_MINIMIZE,
                             false,
                             theme,
@@ -7740,18 +8300,24 @@ impl Shell {
                         )
                         .into_any_element(),
                         gpui::WindowButton::Maximize => {
-                            let (id, icon_path) = if is_maximized {
-                                ("window-restore", icons::WINDOW_RESTORE)
+                            let (id, label, icon_path) = if is_maximized {
+                                ("window-restore", "Restore", icons::WINDOW_RESTORE)
                             } else {
-                                ("window-maximize", icons::WINDOW_MAXIMIZE)
+                                ("window-maximize", "Maximize", icons::WINDOW_MAXIMIZE)
                             };
-                            linux_caption_button(id, icon_path, false, theme, |_, window, _| {
-                                window.zoom_window()
-                            })
+                            linux_caption_button(
+                                id,
+                                label,
+                                icon_path,
+                                false,
+                                theme,
+                                |_, window, _| window.zoom_window(),
+                            )
                             .into_any_element()
                         }
                         gpui::WindowButton::Close => linux_caption_button(
                             "window-close",
+                            "Close",
                             icons::CLOSE,
                             true,
                             theme,
@@ -8110,6 +8676,7 @@ impl Shell {
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
             SettingsSection::AlwaysOn => icons::CLOCK_CIRCLE,
             SettingsSection::Import => icons::ARCHIVE_UP_MINIMALISTIC,
+            SettingsSection::Usage => icons::SPEEDOMETER,
         };
         settings::widgets::scroll_faded(
             "settings-nav-scroll",
@@ -8258,6 +8825,13 @@ impl Shell {
         } else {
             format!("chat-{id}")
         };
+        // While rows are picked for the bulk bar, the wash marks exactly
+        // those rows, so the selection reads at a glance.
+        let selected = if search_query.is_none() && !preview && !self.sidebar_selection.is_empty() {
+            self.sidebar_selection.contains(&id)
+        } else {
+            selected
+        };
         let pr_device = self
             .state
             .read(cx)
@@ -8266,6 +8840,11 @@ impl Shell {
             .find(|chat| chat.id == id)
             .map(|chat| chat.device_id.clone());
         let compact = search_query.is_none() && self.settings.sidebar_compact;
+        let pr_surface = if search_query.is_some() {
+            crate::change_requests::ChangeRequestBadgeSurface::Sidebar
+        } else {
+            crate::change_requests::ChangeRequestBadgeSurface::SessionRow
+        };
         let show_label = search_query.is_some() || self.settings.sidebar_show_project_label;
         let remote = self
             .state
@@ -8300,30 +8879,51 @@ impl Shell {
                 state.send_undelivered(&id, now),
             )
         };
+        let settled = matches!(
+            status,
+            zeron_proto::ChatIndicator::Completed | zeron_proto::ChatIndicator::Idle
+        );
+        let waiting_tasks = if settled && !queued && !undelivered {
+            self.state.read(cx).background_work_for(&id, Utc::now())
+        } else {
+            0
+        };
+        let waiting = waiting_tasks > 0;
         let status_color = if undelivered {
             theme.danger
         } else if queued {
             theme.warning
+        } else if waiting {
+            spaces::status_dot_color(zeron_proto::ChatIndicator::Working, theme)
         } else {
             spaces::status_dot_color(status, theme)
         };
-        let status_label: Option<&'static str> = if undelivered {
-            Some("Failed")
+        let status_label: Option<SharedString> = if undelivered {
+            Some("Failed".into())
         } else if queued {
-            Some("Queued")
+            Some("Queued".into())
+        } else if waiting {
+            Some(spaces::waiting_on_label(waiting_tasks).into())
         } else {
             match status {
-                zeron_proto::ChatIndicator::Working => Some("Working"),
-                zeron_proto::ChatIndicator::AwaitingInput => Some("Input"),
-                zeron_proto::ChatIndicator::AwaitingApproval => Some("Needs approval"),
-                zeron_proto::ChatIndicator::Errored => Some("Failed"),
-                zeron_proto::ChatIndicator::Completed => Some("Done"),
+                zeron_proto::ChatIndicator::Working => Some("Working".into()),
+                zeron_proto::ChatIndicator::AwaitingInput => Some("Input".into()),
+                zeron_proto::ChatIndicator::AwaitingApproval => Some("Needs approval".into()),
+                zeron_proto::ChatIndicator::Errored => Some("Failed".into()),
+                zeron_proto::ChatIndicator::Limited => Some("Limited".into()),
+                zeron_proto::ChatIndicator::Completed => Some("Done".into()),
                 zeron_proto::ChatIndicator::Idle => None,
             }
         };
         let shows_metadata = branch.is_some() || change_request.is_some();
         let queued = queued && !undelivered;
         let working = status == zeron_proto::ChatIndicator::Working && !queued && !undelivered;
+        let working_for = working
+            .then(|| self.sidebar_working_for(&id, Utc::now(), cx))
+            .flatten();
+        let diff_stats = shows_metadata
+            .then(|| self.sidebar_diff_stats(&id, cx))
+            .flatten();
         // Subagents running under this chat show as a "● N" pill beside the
         // row's own activity indicator, never in place of it: the pill takes
         // the time stamp's spot (compact) or leads the status (regular), and
@@ -8339,7 +8939,7 @@ impl Shell {
             })
         };
         let compact_status = compact.then(|| {
-            let glyph = if working {
+            let glyph = if working || waiting {
                 loaders::mini_glyph_spinner(
                     format!("{row_id}-working"),
                     2.0,
@@ -8371,7 +8971,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .aria_label(status_label.unwrap_or("Idle"))
+                .aria_label(status_label.clone().unwrap_or("Idle".into()))
                 .child(glyph)
                 .into_any_element()
         });
@@ -8439,18 +9039,20 @@ impl Shell {
                 div().into_any_element()
             }
         } else {
-            match status_label {
+            match status_label.clone() {
                 Some(label) => {
                     // Glyph slot: Working wears the preset's animated pixel
                     // glyph beside its label, Done wears the check, and the
                     // remaining statuses use a compact dot.
-                    let glyph: AnyElement = if status == zeron_proto::ChatIndicator::Completed {
+                    let glyph: AnyElement = if status == zeron_proto::ChatIndicator::Completed
+                        && !waiting
+                    {
                         icon(icons::CHECK)
                             .size(px(11.0))
                             .flex_none()
                             .text_color(status_color)
                             .into_any_element()
-                    } else if working {
+                    } else if working || waiting {
                         loaders::mini_glyph_spinner(
                             format!("{row_id}-working"),
                             2.0,
@@ -8472,7 +9074,7 @@ impl Shell {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .children(subagent_pill("label"))
+                        .children(subagent_pill("label").filter(|_| !waiting))
                         .child(
                             div()
                                 .flex()
@@ -8485,7 +9087,13 @@ impl Shell {
                                         .text_size(crate::typography::ui_rems(10.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(status_color)
-                                        .child(SharedString::from(label)),
+                                        .child(SharedString::from(match working_for {
+                                            Some(elapsed) => format!(
+                                                "{label} · {}",
+                                                spaces::working_duration_label(elapsed)
+                                            ),
+                                            None => label.to_string(),
+                                        })),
                                 ),
                         )
                         .into_any_element()
@@ -8516,17 +9124,15 @@ impl Shell {
                     move || format!("{row_id}-corner")
                 })
                 .aria_label(if corner_hovered {
-                    if archived { "Unarchive" } else { "Archive" }
-                } else {
-                    if compact {
-                        if remote {
-                            "Remote session"
-                        } else {
-                            "Session actions"
-                        }
+                    SharedString::from(if archived { "Unarchive" } else { "Archive" })
+                } else if compact {
+                    SharedString::from(if remote {
+                        "Remote session"
                     } else {
-                        status_label.unwrap_or("Idle")
-                    }
+                        "Session actions"
+                    })
+                } else {
+                    status_label.unwrap_or("Idle".into())
                 })
                 .when(compact, |el| el.w(px(18.0)).justify_center())
                 .flex_none()
@@ -8543,18 +9149,24 @@ impl Shell {
                 .items_center()
                 .when(!preview, |el| el.cursor_pointer())
                 .when(corner_hovered, |el| {
-                    el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    el.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.dismiss_session_card(cx);
                             cx.stop_propagation();
-                            this.chat_hover_resync = true;
-                            this.set_chat_archived(archive_id.clone(), !archived, cx);
-                        }))
-                        // Above the pill: below it the chip would cover the next row.
-                        .tooltip(crate::settings::widgets::text_tooltip_above(if archived {
-                            "Unarchive session"
-                        } else {
-                            ShortcutId::ArchiveSession.label()
-                        }))
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.chat_hover_resync = true;
+                        this.set_chat_archived(archive_id.clone(), !archived, cx);
+                    }))
+                    // Above the pill: below it the chip would cover the next row.
+                    .tooltip(crate::settings::widgets::text_tooltip_above(if archived {
+                        "Unarchive session"
+                    } else {
+                        ShortcutId::ArchiveSession.label()
+                    }))
                 })
                 .child(corner_body)
                 .into_any_element()
@@ -8573,6 +9185,14 @@ impl Shell {
         let rename_input = (search_query_none && !preview)
             .then(|| self.rename_input_for(&id, ChatRenameSurface::Sidebar))
             .flatten();
+        // Sidebar rows only: the palette's copy already spells out its row,
+        // and a row being renamed keeps the pointer's attention on the field.
+        let hover_card = (search_query_none
+            && !preview
+            && rename_input.is_none()
+            && self.session_hover_card.shown() == Some(id.as_str()))
+        .then(|| self.render_session_hover_card(&id, time_ago.clone(), cx));
+        let card_id = id.clone();
         // Hover fades over transition-colors (godspeed session-row.tsx) — both
         // the wash and the title brighten ride the same 150ms blend.
         let fade_key = format!("{row_id}-hover");
@@ -8630,6 +9250,9 @@ impl Shell {
                     cx.listener(move |this, hovered: &bool, window, cx| {
                         fade_hover(hovered, window, cx);
                         this.chat_hover_resync = false;
+                        if search_query_none {
+                            this.hover_session_card(&card_id, *hovered, cx);
+                        }
                         if *hovered {
                             if this.chat_status_hover.as_deref() != Some(hover_id.as_str()) {
                                 this.chat_status_hover = Some(hover_id.clone());
@@ -8642,7 +9265,25 @@ impl Shell {
                     })
                 })
                 .cursor_pointer()
+                // Pressing, scrolling or opening the menu puts the hover card
+                // away: the row has the pointer's intent now.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.dismiss_session_card(cx)),
+                )
+                .on_scroll_wheel(cx.listener(|this, _, _, cx| this.dismiss_session_card(cx)))
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    // Cmd- and Shift-presses on a sidebar row select it for
+                    // the bulk bar instead of opening it.
+                    if search_query_none
+                        && this.select_sidebar_row(
+                            &select_id,
+                            sidebar_selection::row_click(&event.modifiers()),
+                            cx,
+                        )
+                    {
+                        return;
+                    }
                     // The palette's copy of the row only opens; the sidebar's
                     // double-click edits the title in place.
                     if event.click_count() >= 2 && search_query_none {
@@ -8654,6 +9295,7 @@ impl Shell {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.dismiss_session_card(cx);
                         this.chat_menu.open(ChatMenuState {
                             tab: None,
                             chat_id: menu_id.clone(),
@@ -8727,6 +9369,41 @@ impl Shell {
                     .inset_0(),
                 )
             })
+            // Check both shown and pending cards after layout/occlusion
+            // changes under a stationary pointer. Unmounted rows are handled
+            // by the container's reconciliation.
+            .when(
+                !preview
+                    && search_query_none
+                    && rename_input.is_none()
+                    && self.session_hover_card.target() == Some(id.as_str()),
+                |el| {
+                    let shell = cx.weak_entity();
+                    let chat_id = id.clone();
+                    el.child(
+                        gpui::canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+                            },
+                            move |_, hitbox, window, cx| {
+                                if hitbox.is_hovered(window) {
+                                    return;
+                                }
+                                window.defer(cx, move |_, cx| {
+                                    shell
+                                        .update(cx, |this, cx| {
+                                            this.hover_session_card(&chat_id, false, cx)
+                                        })
+                                        .ok();
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            )
+            .children(hover_card)
             // Line 1: "project @ device", status word / time-ago right.
             .when(!compact && show_label, |el| {
                 el.child(
@@ -8841,14 +9518,14 @@ impl Shell {
                                 crate::change_requests::pull_request_badge_preview(
                                     format!("{row_id}-compact-pr").into(),
                                     summary,
-                                    crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
+                                    pr_surface,
                                     theme,
                                 )
                             } else {
                                 crate::change_requests::pull_request_badge(
                                     format!("{row_id}-compact-pr").into(),
                                     summary,
-                                    crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
+                                    pr_surface,
                                     pr_device.clone(),
                                     theme,
                                 )
@@ -8880,9 +9557,13 @@ impl Shell {
                                 })
                                 .when(show_archive, |el| {
                                     el.cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.dismiss_session_card(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.chat_hover_resync = true;
@@ -8951,6 +9632,29 @@ impl Shell {
                                     .child(popover::search_highlight(branch, search_query, theme)),
                             ))
                         })
+                        .when_some(diff_stats, |el, (additions, deletions)| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .ml(px(2.0))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(crate::typography::ui_rems(10.5))
+                                    .line_height(px(14.0))
+                                    .child(
+                                        div()
+                                            .text_color(crate::changes::add_color(theme))
+                                            .child(SharedString::from(format!("+{additions}"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(crate::changes::del_color(theme))
+                                            .child(SharedString::from(format!("−{deletions}"))),
+                                    ),
+                            )
+                        })
                         // Stable invisible spring keeps the optional PR badge
                         // pinned right without changing no-PR paint.
                         .child(div().flex_1().min_w_0())
@@ -8959,14 +9663,14 @@ impl Shell {
                                 crate::change_requests::pull_request_badge_preview(
                                     format!("{row_id}-pr").into(),
                                     summary,
-                                    crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
+                                    pr_surface,
                                     theme,
                                 )
                             } else {
                                 crate::change_requests::pull_request_badge_with_query(
                                     format!("{row_id}-pr").into(),
                                     summary,
-                                    crate::change_requests::ChangeRequestBadgeSurface::Sidebar,
+                                    pr_surface,
                                     search_query,
                                     pr_device.clone(),
                                     theme,
@@ -9147,6 +9851,7 @@ impl Shell {
     }
 
     fn render_chat_sidebar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.reconcile_session_hover_card(cx);
         if self.sidebar_session_transfer.as_ref().is_some_and(|drag| {
             !cx.has_active_drag() || !self.sidebar_session_transfer_is_valid(&drag.payload, cx)
         }) {
@@ -9159,6 +9864,11 @@ impl Shell {
         {
             self.cancel_pinned_session_drag(cx);
         }
+        if self.sidebar_section_drag.is_some()
+            && (!cx.has_active_drag() || !self.sidebar_section_drag_is_valid(cx))
+        {
+            self.cancel_sidebar_section_drag(cx);
+        }
 
         // Keyed rows: (stable key, estimated height, element) — the key + height
         // list drives the §1.6 resort FLIP diff below (attention-bucket
@@ -9170,7 +9880,7 @@ impl Shell {
         let pinned_count = session_rows.pinned_count;
         let custom_count = session_rows.custom_count;
         let regular_start = pinned_count + custom_count;
-        let keyed = session_rows.rows;
+        let mut keyed = session_rows.rows;
         let regular_count = session_rows.regular_count;
         let ungrouped = self.settings.sidebar_organization == SidebarOrganization::InOneList;
         let regular_body_height = spaces::SIDEBAR_DISCLOSURE_BODY_INSET
@@ -9244,6 +9954,7 @@ impl Shell {
         }
         if self.pinned_session_drag.is_none()
             && self.sidebar_session_transfer.is_none()
+            && self.sidebar_section_drag.is_none()
             && self.sidebar_prev_order != order
         {
             let key_order_changed = sidebar_key_order_changed(&self.sidebar_prev_order, &order);
@@ -9285,10 +9996,32 @@ impl Shell {
                     .is_none_or(|drag| drag.preview.as_ref().is_none_or(|gap| gap.pinned))
             })
             .map(|drag| (drag.from, drag.over, drag.prev_over, drag.epoch));
+        // A lifted custom section leaves an empty slot behind and paints in
+        // the list's movement layer; its siblings slide around the gap.
+        let section_offsets = self
+            .sidebar_section_drag_offsets()
+            .filter(|(_, offsets)| offsets.len() == custom_count);
+        let lifted_section = section_offsets.as_ref().and_then(|(from, _)| {
+            let height = self.sidebar_section_drag.as_ref()?.heights[*from];
+            let (_, _, slot) = keyed.get_mut(pinned_count + from)?;
+            let placeholder = div().flex_none().h(px(height)).into_any_element();
+            let section = std::mem::replace(slot, placeholder);
+            self.render_lifted_sidebar_section(section, theme)
+        });
         let list_items: Vec<AnyElement> = keyed
             .into_iter()
             .enumerate()
             .map(|(ix, (key, _, element))| {
+                if let Some((_, offsets)) = &section_offsets
+                    && let Some(offset) =
+                        ix.checked_sub(pinned_count).and_then(|ix| offsets.get(ix))
+                {
+                    return div()
+                        .relative()
+                        .top(px(*offset))
+                        .child(element)
+                        .into_any_element();
+                }
                 if ix < pinned_count
                     && let Some((from, over, prev_over, drag_epoch)) = pinned_drag
                 {
@@ -9349,8 +10082,13 @@ impl Shell {
             })
             .collect();
 
-        // t3code's archived accordion, below the active list.
-        let archived_section = self.render_archived_section(theme, cx);
+        // The Snoozed, Settled and (t3code's) Archived accordions, below the
+        // active list.
+        let shelves: Vec<AnyElement> = spaces::SidebarShelf::ALL
+            .into_iter()
+            .filter_map(|shelf| self.render_shelf_section(shelf, theme, cx))
+            .collect();
+        let zoomies_section = self.render_zoomies_section(theme, cx);
 
         // The space filter lives ABOVE the scroll region (fixed) so its
         // dropdown can float without being clipped by the list's overflow.
@@ -9362,6 +10100,7 @@ impl Shell {
             let regular_empty = regular_items.is_empty();
             let pinned_group = show_pinned_section
                 .then(|| self.render_pinned_section(pinned_items, pinned_body_height, theme, cx));
+            let section_bounds = self.sidebar_section_bounds.clone();
             div()
                 .id("sidebar-active-sessions")
                 .flex()
@@ -9369,7 +10108,20 @@ impl Shell {
                 .gap(px(SIDEBAR_LIST_GAP))
                 .pb(px(Theme::SPACE_SM))
                 .when_some(pinned_group, |el, group| el.child(group))
-                .children(custom_items)
+                // Each section's painted slot measures the reorder's hit
+                // testing and displacement.
+                .when(!custom_items.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SIDEBAR_LIST_GAP))
+                            .on_children_prepainted(move |bounds, _, _| {
+                                *section_bounds.borrow_mut() = bounds;
+                            })
+                            .children(custom_items),
+                    )
+                })
                 .when(
                     !regular_items.is_empty() || self.sidebar_session_transfer.is_some(),
                     |el| {
@@ -9530,15 +10282,28 @@ impl Shell {
                             this.cancel_sidebar_session_transfer(cx);
                         },
                     ))
+                    // A section reorder lands wherever it is released in the list.
+                    .on_drag_move::<SidebarSectionDrag>(cx.listener(
+                        |this, event: &gpui::DragMoveEvent<SidebarSectionDrag>, _, cx| {
+                            this.track_sidebar_section_drag(event.event.position, cx);
+                        },
+                    ))
+                    .on_drop::<SidebarSectionDrag>(cx.listener(
+                        |this, payload: &SidebarSectionDrag, _, cx| {
+                            this.finish_sidebar_section_drag(payload, cx);
+                        },
+                    ))
                     .px(px(Theme::SPACE_SM))
                     .flex()
                     .flex_col()
                     // No "Sessions" header (user request) — the list
                     // is the whole column; a little air stands in.
                     .pt(px(SIDEBAR_LIST_PAD_TOP))
+                    .children(zoomies_section)
                     .child(active_list)
-                    .children(archived_section)
-                    .children(moving_row),
+                    .children(shelves)
+                    .children(moving_row)
+                    .children(lifted_section),
             )),
         )
         .fade_overflow_y(&self.sidebar_scroll);
@@ -9549,14 +10314,29 @@ impl Shell {
         let github_star_banner = self.render_github_star_banner(update_strip.is_some(), theme, cx);
 
         div()
+            .id("chat-sidebar")
+            .track_focus(&self.sidebar_focus)
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                this.capture_sidebar_focus(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event, _, cx| this.on_sidebar_key_down(event, cx)))
             .w(px(self.sidebar_content_width()))
             .h_full()
             .flex()
             .flex_col()
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
+            .child(self.render_inbox_entry(theme, cx))
+            .child(self.render_mission_control_entry(theme, cx))
+            .children(
+                crate::settings::conductor_preview(cx)
+                    .then(|| self.render_conductor_entries(theme, cx)),
+            )
             .child(filter_row)
             .child(sidebar_lists)
+            .when_some(self.render_sidebar_bulk_bar(theme, cx), |el, bar| {
+                el.child(bar)
+            })
             // Global connection pill (durable-by-design UI truth): appears
             // whenever the edge posture is degraded; hidden while healthy —
             // appearing IS the signal.
@@ -9693,6 +10473,16 @@ impl Shell {
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(tone)
             .child(div().flex_1().min_w_0().child(label));
+        if action == crate::app_update::StripAction::Restart {
+            // The whole strip restarts; the trailing word says so.
+            strip = strip.child(
+                div()
+                    .flex_none()
+                    .ml(px(Theme::SPACE_SM))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Restart"),
+            );
+        }
         if action != crate::app_update::StripAction::None {
             strip = strip
                 .cursor_pointer()
@@ -10006,7 +10796,10 @@ impl Shell {
         let pull_requests = self.render_pull_requests_button(theme, cx);
         let theme = &theme.for_popup();
         let open = self.user_menu.is_open();
-        let action = account_menu_action(self.state.read(cx).workspace_scope, self.sync_flow);
+        let action = {
+            let state = self.state.read(cx);
+            account_menu_action(state.workspace_scope, self.sync_flow, state.sync_available)
+        };
         // The profile pill hugs avatar + name (shrinking so long names fade
         // out); the gap between it and the settings button is not interactive.
         let initial: SharedString = user_line
@@ -10199,12 +10992,16 @@ impl Shell {
         // Settings is a toggle: while its page is up the button keeps the
         // hover wash + full-strength glyph, and a click returns to chat.
         let settings_open = matches!(self.route, Route::Settings(_));
-        let settings_tooltip: SharedString = match (settings_open, cfg!(target_os = "macos")) {
-            (false, true) => "Settings · ⌘,".into(),
-            (false, false) => "Settings · Ctrl+,".into(),
-            (true, true) => "Close settings · ⌘,".into(),
-            (true, false) => "Close settings · Ctrl+,".into(),
-        };
+        let settings_tooltip: SharedString = format!(
+            "{} · {}",
+            if settings_open {
+                "Close settings"
+            } else {
+                "Settings"
+            },
+            crate::settings::badge_combo("mod-,")
+        )
+        .into();
         let voice_trigger = self.render_voice_trigger(theme, cx);
         div()
             .w_full()
@@ -10692,6 +11489,10 @@ impl Shell {
             cx.notify();
             return true;
         }
+        if self.add_to_device.is_some() {
+            self.close_add_to_device(cx);
+            return true;
+        }
         if self.discard_working_tree.is_some() {
             self.discard_working_tree = None;
             cx.notify();
@@ -10709,6 +11510,10 @@ impl Shell {
         // The folded-breadcrumbs menu floats over the palette; it closes first.
         if self.add_space.is_some() && self.project_crumb_menu.is_open() {
             self.close_project_crumb_menu(cx);
+            return true;
+        }
+        // A typed path gives the crumbs back before the palette closes.
+        if self.add_space_cancel_path_edit(cx) {
             return true;
         }
         if self.add_space.is_some() {
@@ -10730,8 +11535,13 @@ impl Shell {
         if self.right_plus.get().is_some() {
             return true;
         }
-        self.active_changes(cx)
+        if self
+            .active_changes(cx)
             .is_some_and(|changes| changes.update(cx, |changes, cx| changes.handle_escape(cx)))
+        {
+            return true;
+        }
+        self.escape_sidebar_selection(cx)
     }
 
     fn on_key_down_capture(
@@ -10855,10 +11665,10 @@ impl Shell {
             let menu = popover::popover_card(&theme)
                 .w(px(216.0))
                 .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    // The Copy submenu floats outside this card: a press on
-                    // it is inside the menu.
+                    // The Copy and Snooze submenus float outside this card:
+                    // a press on one is inside the menu.
                     if this
-                        .chat_copy_bounds
+                        .chat_submenu_bounds
                         .is_some_and(|bounds| bounds.contains(&event.position))
                     {
                         return;
@@ -10867,24 +11677,60 @@ impl Shell {
                 }))
                 .flex()
                 .flex_col();
-            let copy_open = menu_state.page == ChatMenuPage::Copy;
             let menu = if chat_id.is_empty() {
                 menu
             } else {
                 let rename = popover::menu_row(&theme, false, format!("chat-menu-rename-{chat_id}"))
                     .id("chat-menu-rename")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // A side chat's title is edited on its row under the
-                        // file tree: dock the explorer when the menu came
-                        // from its tab.
-                        if is_side_chat && !this.files_panel_open(cx) {
-                            this.add_files_surface(window, cx);
-                        }
+                    .debug_selector(|| "chat-menu-rename".into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_rename_chat(rename_id.clone(), cx)
                     }))
                     .child(icon(icons::PEN).size(px(16.0)).text_color(theme.text_muted))
                     .child(SharedString::from("Rename"));
                 let menu = menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_RENAME, rename, cx));
+                let regenerate_id = chat_id.clone();
+                let regenerate = popover::menu_row(
+                    &theme,
+                    false,
+                    format!("chat-menu-regenerate-title-{chat_id}"),
+                )
+                .id("chat-menu-regenerate-title")
+                .debug_selector(|| "chat-menu-regenerate-title".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.regenerate_chat_title(regenerate_id.clone(), cx)
+                }))
+                .child(
+                    icon(icons::MAGIC_STICK_3)
+                        .size(px(16.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(SharedString::from("Regenerate title"));
+                let menu = menu.child(self.chat_menu_hover_row(
+                    CHAT_MENU_ROW_REGENERATE_TITLE,
+                    regenerate,
+                    cx,
+                ));
+                let open_window_id = chat_id.clone();
+                let open_window = popover::menu_row(
+                    &theme,
+                    false,
+                    format!("chat-menu-new-window-{chat_id}"),
+                )
+                .id("chat-menu-new-window")
+                .debug_selector(|| "chat-menu-new-window".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_chat_menu(cx);
+                    this.open_detached_chat(open_window_id.clone(), cx);
+                }))
+                .child(
+                    icon(icons::ALT_ARROW_RIGHT)
+                        .size(px(16.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(SharedString::from("Open in New Window"));
+                let menu =
+                    menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_NEW_WINDOW, open_window, cx));
                 let menu = if is_side_chat {
                     menu
                 } else {
@@ -10907,9 +11753,34 @@ impl Shell {
                                     .text_color(theme.text_muted),
                             )
                             .child(SharedString::from("Archive"));
-                    let copy = self.render_chat_copy_trigger(&chat_id, copy_open, &theme, cx);
-                    menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_PIN, pin, cx))
-                        .child(self.chat_menu_hover_row(CHAT_MENU_ROW_ARCHIVE, archive, cx))
+                    let copy = self.render_chat_submenu_trigger(
+                        &chat_id,
+                        ChatMenuPage::Copy,
+                        icons::COPY,
+                        "Copy",
+                        &theme,
+                        cx,
+                    );
+                    let schedule_id = chat_id.clone();
+                    let schedule =
+                        popover::menu_row(&theme, false, format!("chat-menu-schedule-{chat_id}"))
+                            .id("chat-menu-schedule")
+                            .debug_selector(|| "chat-menu-schedule".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.convert_chat_to_zoomie(schedule_id.clone(), cx)
+                            }))
+                            .child(
+                                icon(icons::FAST_TIER)
+                                    .size(px(16.0))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(SharedString::from("Run this on a schedule…"));
+                    let menu = menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_PIN, pin, cx));
+                    let menu = self.render_lifecycle_menu_rows(menu, &chat_id, &theme, cx);
+                    let menu =
+                        menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_SCHEDULE, schedule, cx));
+                    let menu = self.render_question_timeout_row(menu, &chat_id, &theme, cx);
+                    menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_ARCHIVE, archive, cx))
                         .child(self.chat_menu_hover_row(CHAT_MENU_ROW_COPY, copy, cx))
                 };
                 let delete = popover::menu_row(&theme, false, format!("chat-menu-delete-{chat_id}"))
@@ -10917,8 +11788,7 @@ impl Shell {
                     .text_color(theme.danger)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_chat_menu(cx);
-                        this.delete_confirm = Some(delete_id.clone());
-                        cx.notify();
+                        this.request_delete_chat(delete_id.clone(), cx);
                     }))
                     .child(
                         icon(icons::TRASH_BIN_MINIMALISTIC)
@@ -10978,9 +11848,16 @@ impl Shell {
         if let Some(menu) = self.render_pull_request_tab_menu(cx) {
             overlays.push(menu);
         }
+        if let Some(menu) = self.render_bulk_snooze_menu(&theme, cx) {
+            overlays.push(menu);
+        }
 
         overlays.extend(self.render_space_overlays(viewport, window, cx));
         overlays.extend(self.render_section_overlays(viewport, window, cx));
+        overlays.extend(self.render_conductor_overlays(viewport, window, cx));
+        if let Some(overlay) = self.render_mission_control_overlay(viewport, cx) {
+            overlays.push(overlay);
+        }
         if let Some(overlay) = self.render_command_palette(viewport, window, cx) {
             overlays.push(overlay);
         }
@@ -10990,49 +11867,15 @@ impl Shell {
         if let Some(overlay) = self.render_project_action_overlay(viewport, window, cx) {
             overlays.push(overlay);
         }
+        if let Some(overlay) = self.render_environment_overlay(viewport, window, cx) {
+            overlays.push(overlay);
+        }
+        if let Some(overlay) = self.render_add_to_device_overlay(viewport, window, cx) {
+            overlays.push(overlay);
+        }
 
-        if let Some(chat_id) = self.delete_confirm.clone() {
-            let title = transcript::single_line(
-                &self
-                    .state
-                    .read(cx)
-                    .chats
-                    .iter()
-                    .find(|c| c.id == chat_id)
-                    .and_then(|c| c.title.clone())
-                    .unwrap_or_else(|| "New session".into()),
-            );
-            let card = popover::dialog_card(&theme)
-                .child(popover::dialog_title(&theme, "Delete session?"))
-                .child(div().mt(px(6.0)).child(popover::dialog_body(
-                    &theme,
-                    format!("\u{201C}{title}\u{201D} will be permanently deleted. This can\u{2019}t be undone."),
-                )))
-                .child(
-                    div()
-                        .mt(px(16.0))
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(
-                            popover::btn_ghost(&theme, "Cancel", "delete-chat-cancel")
-                                .id("delete-chat-cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.delete_confirm = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            popover::btn_danger(&theme, "Delete")
-                                .id("delete-chat-confirm")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_chat(chat_id.clone(), cx)
-                                })),
-                        ),
-                )
-                .into_any_element();
-            overlays.push(popover::modal("delete-chat-dialog", viewport, card));
+        if let Some(dialog) = self.render_delete_chat_dialog(viewport, &theme, cx) {
+            overlays.push(dialog);
         }
 
         if let Some(flow) = self.discard_working_tree.clone() {
@@ -11224,6 +12067,9 @@ impl Shell {
         let theme = &theme_owned;
         let (border, text, faint) = (theme.border, theme.text, theme.text_faint);
 
+        if matches!(self.route, Route::Inbox) {
+            return self.render_inbox_outlet(window, cx);
+        }
         if matches!(self.route, Route::PullRequests) {
             if self.pull_requests_page.is_none() {
                 self.pull_requests_page =
@@ -11365,6 +12211,11 @@ impl Shell {
             self.transcript
                 .update(cx, |transcript, cx| transcript.finish_route_exit(cx));
         }
+        let find_bar = if has_selection {
+            self.render_find_bar(window, cx)
+        } else {
+            None
+        };
         let outlet: AnyElement = if has_selection || departing_transcript {
             div()
                 .relative()
@@ -11388,6 +12239,7 @@ impl Shell {
                 .when(departing_transcript, |el| {
                     el.child(div().absolute().inset_0().occlude())
                 })
+                .children(find_bar)
                 .into_any_element()
         } else if !has_spaces && !no_project {
             // Onboarding (first boot / after the destructive wipe): no folders
@@ -11476,6 +12328,24 @@ impl Shell {
                 this.capture_navigation_focus(false, false, window, cx);
             }))
             .on_key_down(|event, _, cx| navigation_focus::copy_transcript_selection(event, cx))
+            // Reading-mode paging lives in the main navigation scope: clicking
+            // the transcript focuses `navigation_focus.main`, while a focused
+            // composer (or the right pane) leaves it unfocused, so typing and
+            // other panes are never intercepted. It has to sit on this
+            // ancestor: gpui dispatches key events along the focused node's
+            // ancestor path, so the transcript root (a descendant) never sees
+            // them when the pane owns focus. A dedicated track_focus handle on
+            // the transcript root would steal that focus on click.
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if this.navigation_focus.main.is_focused(window) {
+                    let transcript = this.transcript.clone();
+                    let handled = transcript
+                        .update(cx, |transcript, cx| transcript.on_reading_key(event, cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .relative()
             .flex_1()
             .min_w_0()
@@ -13313,6 +14183,7 @@ fn windows_caption_button(
 /// of the drag strip's event surface (see [`window_control_button`]).
 fn linux_caption_button(
     id: &'static str,
+    label: &'static str,
     icon_path: &'static str,
     close: bool,
     theme: &Theme,
@@ -13337,6 +14208,9 @@ fn linux_caption_button(
         .rounded(px(6.0))
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .tooltip(crate::settings::widgets::text_tooltip(label))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(move |event, window, cx| {
@@ -13445,6 +14319,7 @@ impl Render for Shell {
         let wake = shell_clock_wake(self.state.read(cx), now);
         self.clock
             .arm(wake, now, |shell: &mut Shell| &mut shell.clock, cx);
+        self.ensure_preview_driver(window, cx);
         let active_files_key = self.panel_key(cx);
         let hidden_explorers = self
             .files
@@ -13489,6 +14364,7 @@ impl Render for Shell {
             }
         }
         self.focus_rename_chat(window, cx);
+        self.focus_snooze_custom(window, cx);
 
         self.render_time = Some(self.motion_time());
         if self.all_file_edits_flushed(cx)
@@ -13545,6 +14421,14 @@ impl Render for Shell {
         self.reduced_motion = motion::reduced_motion(cx);
         self.motion_active.set(false);
         self.track_horizontal_fit(cx);
+        // The sidebar's render reconciles the card against its rows.
+        if !matches!(gate, GatePhase::Ready)
+            || restart_required
+            || matches!(self.route, Route::Settings(_))
+            || self.sidebar_target() <= 0.0
+        {
+            self.dismiss_session_card(cx);
+        }
         self.suspend_hidden_right_images(cx);
         // After the fit tracking, which starts a fit exit this frame.
         let browser_active = matches!(gate, GatePhase::Ready)
@@ -13647,6 +14531,10 @@ impl Render for Shell {
                 });
                 cx.notify();
             }));
+        }
+        if self.palette_keystroke_log.is_none() {
+            self.palette_keystroke_log =
+                Some(cx.observe_keystrokes(|_, event, _, _| log_palette_keystroke(event)));
         }
         if self.settings_restore_pending {
             self.settings_restore_pending = false;
@@ -13792,6 +14680,14 @@ impl Render for Shell {
                 },
             ))
             .on_action(cx.listener(
+                |this,
+                 action: &crate::pull_request_detail::OpenPullRequestInBrowser,
+                 window,
+                 cx| {
+                    this.browse_chat_pull_request(action.0.clone(), window, cx);
+                },
+            ))
+            .on_action(cx.listener(
                 |this, _: &crate::pull_request_detail::ClosePullRequest, _, cx| {
                     if let Some(ix) = this.pull_request_pane.active_index() {
                         this.close_pull_request_tab(ix, cx);
@@ -13815,7 +14711,10 @@ impl Render for Shell {
                         this.open_add_space_on_device(&action.device, cx);
                         return;
                     }
-                    this.open_new_session(Some(action.project_id.clone()), cx);
+                    this.open_new_session(
+                        Some(NewSessionTarget::Project(action.project_id.clone())),
+                        cx,
+                    );
                     // Stage after the composer has swapped to the new
                     // session's draft, which runs on the state observation
                     // `open_new_session` just queued. A draft already waiting
@@ -13832,6 +14731,31 @@ impl Render for Shell {
                                     format!("{draft}\n\n{prompt}")
                                 };
                                 input.set_text(text, cx)
+                            });
+                            composer.focus_pending = true;
+                            cx.notify();
+                        });
+                    });
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::usage_cockpit::OpenUsageCockpit, _, cx| {
+                    this.open_settings(SettingsSection::Usage, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, action: &crate::usage_cockpit::OpenContinuedChat, _, cx| {
+                    this.open_chat(action.chat_id.clone(), cx);
+                    // Stage once the composer has swapped to the chat's draft
+                    // (the selection's state observation runs first).
+                    let composer = this.composer.clone();
+                    let prompt = action.prompt.clone();
+                    cx.defer(move |cx| {
+                        composer.update(cx, |composer, cx| {
+                            composer.input.update(cx, |input, cx| {
+                                if input.text().trim().is_empty() {
+                                    input.set_text(prompt, cx);
+                                }
                             });
                             composer.focus_pending = true;
                             cx.notify();
@@ -13878,6 +14802,38 @@ impl Render for Shell {
                     this.archive_selected_chat(cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &SettleSession, _, cx| {
+                if matches!(this.route, Route::Chat) && !this.overlay_owns_keyboard(cx) {
+                    this.settle_selected_chat(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
+                if !this.overlay_owns_keyboard(cx) {
+                    this.navigate_back(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, _, cx| {
+                if !this.overlay_owns_keyboard(cx) {
+                    this.navigate_forward(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffPane, window, cx| {
+                if matches!(this.route, Route::Chat) {
+                    this.toggle_diff_pane(window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                if matches!(this.route, Route::Chat) {
+                    this.reopen_closed_surface(window, cx)
+                }
+            }))
+            // An Undo that reaches the shell found no text field to edit:
+            // it undoes the last sidebar lifecycle action instead.
+            .on_action(cx.listener(|this, _: &crate::composer::Undo, _, cx| {
+                if !this.overlay_owns_keyboard(cx) {
+                    this.undo_lifecycle_action(cx)
+                }
+            }))
             // A jump routes back to chat itself, so Settings is not a dead
             // spot — the same call a click on that sidebar row makes. But an
             // open picker/palette owns the keyboard: no jumping underneath
@@ -13898,8 +14854,24 @@ impl Render for Shell {
             .on_modifiers_changed(
                 cx.listener(|this, event, _, cx| this.on_modifiers_changed(event, cx)),
             )
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                let pickers = this.composer.read(cx).pickers().clone();
+                pickers.update(cx, |p, cx| p.on_space_key_up(event.keystroke.key.as_str(), window, cx));
+            }))
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                tracing::info!(
+                    target: "godspeed::keys",
+                    route = ?this.route,
+                    opening = this.command_palette.is_none(),
+                    "command palette shortcut handled"
+                );
                 this.toggle_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMissionControl, window, cx| {
+                this.toggle_mission_control(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindInThread, window, cx| {
+                this.open_find_bar(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenModelPicker, window, cx| {
                 if matches!(this.route, Route::Chat) && !this.overlay_owns_keyboard(cx) {
@@ -13907,11 +14879,30 @@ impl Render for Shell {
                     pickers.update(cx, |pickers, cx| pickers.open_model_menu(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenProjectPicker, window, cx| {
+                // Fresh/new-session canvas only — never steal the combo from an
+                // existing chat's view.
+                if matches!(this.route, Route::Chat)
+                    && this.state.read(cx).selected_chat.is_none()
+                    && !this.overlay_owns_keyboard(cx)
+                {
+                    let pickers = this.composer.read(cx).pickers().clone();
+                    pickers.update(cx, |pickers, cx| {
+                        pickers.open_project_picker_shortcut(window, cx);
+                    });
+                }
+            }))
             .on_action(cx.listener(|this, _: &CycleAccessMode, _, cx| {
                 if matches!(this.route, Route::Chat) && !this.overlay_owns_keyboard(cx) {
                     let pickers = this.composer.read(cx).pickers().clone();
                     pickers.update(cx, |pickers, cx| pickers.cycle_access_mode(cx));
                 }
+            }))
+            .on_action(cx.listener(|this, _: &IncreaseEffort, _, cx| {
+                this.step_effort(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DecreaseEffort, _, cx| {
+                this.step_effort(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &AddSpacePalette, _, cx| {
                 if matches!(this.route, Route::Settings(_)) {
@@ -14311,7 +15302,8 @@ impl Render for Shell {
             // element at the window edges.
             .children(Self::render_linux_resize_borders(window));
         self.render_time = None;
-        root
+        // Wheel notches anywhere in the window glide (Appearance → Motion).
+        crate::smooth_scroll::smooth_scroll(root)
     }
 }
 
@@ -14351,6 +15343,8 @@ mod tests {
             last_seen_at: None,
             room_gen: None,
             parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
         }
     }
 
@@ -14871,8 +15865,9 @@ mod tests {
         assert_eq!(exit_confirmation(true, false, 0), None);
         assert_eq!(exit_confirmation(false, false, 3), None);
         assert_eq!(exit_confirmation(true, true, 3), None);
-        assert_eq!(exit_confirm_copy(1).0, "1 agent is running");
-        assert_eq!(exit_confirm_copy(3).0, "3 agents are running");
+        assert_eq!(exit_confirm_copy(1, false).0, "1 agent is running");
+        assert_eq!(exit_confirm_copy(3, false).0, "3 agents are running");
+        assert!(exit_confirm_copy(2, true).1.contains("restarting to update"));
     }
 
     #[test]
@@ -15056,16 +16051,21 @@ mod tests {
     #[test]
     fn account_actions_follow_the_attached_workspace_scope() {
         assert_eq!(
-            account_menu_action(Some(WorkspaceScope::Local), SyncFlow::Idle),
+            account_menu_action(Some(WorkspaceScope::Local), SyncFlow::Idle, true),
             Some(AccountMenuAction::EnableSync)
         );
         assert_eq!(
-            account_menu_action(Some(WorkspaceScope::Synced), SyncFlow::Idle),
+            account_menu_action(Some(WorkspaceScope::Synced), SyncFlow::Idle, true),
             Some(AccountMenuAction::SignOut)
         );
         assert_eq!(
-            account_menu_action(Some(WorkspaceScope::Development), SyncFlow::Idle),
+            account_menu_action(Some(WorkspaceScope::Development), SyncFlow::Idle, true),
             None
+        );
+        assert_eq!(
+            account_menu_action(Some(WorkspaceScope::Local), SyncFlow::Idle, false),
+            None,
+            "a local-only install never offers sync"
         );
     }
 
@@ -15142,6 +16142,7 @@ mod tests {
             account_menu_action(
                 Some(WorkspaceScope::Local),
                 SyncFlow::SwitchOffer { notice_open: false },
+                true,
             ),
             Some(AccountMenuAction::RestartPending)
         );
@@ -15228,7 +16229,7 @@ mod tests {
         // no local runtime left to re-derive an offer from, so this menu row
         // is the only path back to the retry dialog.
         assert_eq!(
-            account_menu_action(Some(WorkspaceScope::Synced), dismissed),
+            account_menu_action(Some(WorkspaceScope::Synced), dismissed, true),
             Some(AccountMenuAction::RestartPending),
             "retry must remain reachable after dismissal"
         );
@@ -15236,13 +16237,14 @@ mod tests {
             account_menu_action(
                 Some(WorkspaceScope::Synced),
                 SyncFlow::ImportFailed { notice_open: true },
+                true,
             ),
             Some(AccountMenuAction::RestartPending)
         );
 
         // Resolving the failure restores the normal synced menu.
         assert_eq!(
-            account_menu_action(Some(WorkspaceScope::Synced), SyncFlow::Idle),
+            account_menu_action(Some(WorkspaceScope::Synced), SyncFlow::Idle, true),
             Some(AccountMenuAction::SignOut)
         );
     }
@@ -16403,13 +17405,17 @@ mod exit_regressions {
                 settings::update(SavePolicy::Immediate, cx, |settings| {
                     settings.reduce_motion = crate::motion::ReduceMotion::On;
                     settings.pause_animations_in_background = true;
+                    settings.animated_dock_icon = false;
                 });
+                settings::set_smooth_scrolling(false, cx);
                 // Any shell-owned change (sidebar width, panels) republishes
                 // the working copy; it must not revert the motion choices.
                 shell.schedule_save(cx);
                 let saved = settings::current(cx);
                 assert_eq!(saved.reduce_motion, crate::motion::ReduceMotion::On);
                 assert!(saved.pause_animations_in_background);
+                assert!(!saved.animated_dock_icon);
+                assert!(!saved.smooth_scrolling);
             })
             .unwrap();
     }
@@ -17468,6 +18474,8 @@ mod exit_regressions {
                         harness_session_id: None,
                         harness_session_cwd: None,
                         parent_chat_id: None,
+                        limit: None,
+                        lifecycle: Default::default(),
                         space_id: Some("other".into()),
                         last_seen_at: None,
                         room_gen: None,
@@ -17535,15 +18543,78 @@ mod exit_regressions {
                     state.apply_spaces(vec![space("one"), space("two")]);
                 });
                 shell.settings.space_filter = None;
-                shell.open_new_session(Some("two".into()), cx);
+                shell.open_new_session(Some(NewSessionTarget::Project("two".into())), cx);
                 let state = shell.state.read(cx);
                 assert!(state.selected_chat.is_none());
                 assert_eq!(state.selected_space.as_deref(), Some("two"));
 
                 // The explicit project wins over a standing filter.
                 shell.settings.space_filter = Some("one".into());
-                shell.open_new_session(Some("two".into()), cx);
+                shell.open_new_session(Some(NewSessionTarget::Project("two".into())), cx);
                 assert_eq!(shell.state.read(cx).selected_space.as_deref(), Some("two"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn new_session_without_a_project_homes_the_canvas_on_that_device(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+            crate::app_menus::init(cx);
+            crate::history::init(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                cx,
+            );
+            settings::init(settings::UiSettings::default(), dir.path(), cx);
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: dir.path().into(),
+                    ipc_port: 0,
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: zeron_proto::HarnessId::Mock,
+                },
+                cx,
+            )
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.state.update(cx, |state, cx| {
+                    state.apply_spaces(vec![zeron_proto::Space {
+                        id: "repo".into(),
+                        device_id: "local".into(),
+                        path: "/repo".into(),
+                        name: None,
+                        git_detected: false,
+                        git_checked_at: None,
+                        checkout_id: None,
+                        repository_id: None,
+                        created_at: Utc::now(),
+                    }]);
+                    state.select_space(Some("repo".into()), cx);
+                });
+                // The opt-out wins over a standing filter, which the shell
+                // then drops so the first send stays visible.
+                shell.settings.space_filter = Some("repo".into());
+                shell.open_new_session(Some(NewSessionTarget::NoProject("remote".into())), cx);
+                let state = shell.state.read(cx);
+                assert!(state.selected_chat.is_none());
+                assert!(state.no_project);
+                assert!(state.selected_space.is_none());
+                assert_eq!(state.effective_device_id().as_deref(), Some("remote"));
+                shell.on_state_changed(&shell.state.clone(), cx);
+                assert!(shell.settings.space_filter.is_none());
             })
             .unwrap();
     }
@@ -17675,6 +18746,103 @@ mod exit_regressions {
             .unwrap();
         cx.run_until_parked();
         assert!(weak.upgrade().is_none());
+    }
+
+    /// "In-app browser" opens pull requests in a Browser tab beside the
+    /// conversation, from a link or a badge, and in the default browser off a
+    /// session. "Default browser" keeps a clicked link out of Godspeed while the
+    /// explicit "Open in Godspeed" still opens a Browser tab.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    fn pull_requests_open_in_browser_tabs_when_settings_ask(cx: &mut TestAppContext) {
+        use crate::markdown::render::{LinkAction, LinkActivation, LinkOutcome, LinkTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = settings::UiSettings::default();
+        initial.pull_request_destination = settings::PullRequestDestination::Browser;
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+            crate::app_menus::init(cx);
+            settings::init(initial, dir.path(), cx);
+        });
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: dir.path().into(),
+                    ipc_port: 0,
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: zeron_proto::HarnessId::Mock,
+                },
+                cx,
+            )
+        });
+        window
+            .update(cx, |shell, window, cx| {
+                shell.active_chat = "first-session".into();
+                shell.state.update(cx, |state, _| {
+                    state.selected_chat = Some("first-session".into())
+                });
+                let mut link = LinkActivation {
+                    target: LinkTarget::new("#1", "https://github.com/a/b/pull/1/files"),
+                    action: LinkAction::Primary,
+                    source_session: Some("first-session".into()),
+                };
+                let shown = |shell: &Shell, cx: &App| {
+                    let RightSurface::Browser(id) = shell.resolved_right_active(cx) else {
+                        panic!("a Browser tab is active");
+                    };
+                    shell.browsers[&id].read(cx).page.url.clone()
+                };
+                assert_eq!(
+                    shell.activate_session_link(&link, window, cx),
+                    LinkOutcome::Internal
+                );
+                assert!(shell.right_pane_open(cx));
+                assert_eq!(
+                    shown(shell, cx).as_deref(),
+                    Some("https://github.com/a/b/pull/1/files")
+                );
+                assert!(shell.chat_pull_requests.is_empty());
+                // A badge: the same Browser tab, beside the conversation.
+                shell.browse_chat_pull_request("https://github.com/c/d/pull/2".into(), window, cx);
+                assert_eq!(
+                    shown(shell, cx).as_deref(),
+                    Some("https://github.com/c/d/pull/2")
+                );
+                assert_eq!(shell.browsers.len(), 2);
+                // "Default browser": a click leaves Godspeed, links stay in
+                // Godspeed otherwise, and "Open in Godspeed" opens a Browser tab.
+                settings::update(settings::SavePolicy::Immediate, cx, |settings| {
+                    settings.pull_request_destination = settings::PullRequestDestination::External;
+                });
+                assert!(settings::current(cx).open_web_links_in_zeron);
+                assert_eq!(
+                    shell.activate_session_link(&link, window, cx),
+                    LinkOutcome::External("https://github.com/a/b/pull/1/files".into())
+                );
+                assert_eq!(shell.browsers.len(), 2);
+                link.action = LinkAction::Internal;
+                assert_eq!(
+                    shell.activate_session_link(&link, window, cx),
+                    LinkOutcome::Internal
+                );
+                assert_eq!(shell.browsers.len(), 3);
+                assert!(shell.chat_pull_requests.is_empty());
+                // Off a session, a badge falls back to the default browser.
+                shell.enter_pull_requests_route(cx);
+                shell.browse_chat_pull_request("https://github.com/e/f/pull/3".into(), window, cx);
+                assert_eq!(shell.browsers.len(), 3);
+            })
+            .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/e/f/pull/3")
+        );
     }
 
     /// Encoded destinations open the decoded path, and an absolute
@@ -18789,6 +19957,237 @@ impl Shell {
     }
 }
 
+/// The README demo recording drives the production shell through these.
+#[cfg(feature = "demo-fixture")]
+impl Shell {
+    pub fn fixture_demo_mission_control(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open {
+            self.open_mission_control(window, cx);
+        } else {
+            self.close_mission_control(window, cx);
+        }
+    }
+    pub fn fixture_demo_inbox(&mut self, cx: &mut Context<Self>) {
+        self.open_inbox(cx);
+    }
+    pub fn fixture_demo_open_receipt(&self, cx: &mut Context<Self>) {
+        self.transcript
+            .update(cx, |t, cx| t.fixture_open_receipt(cx));
+    }
+    pub fn fixture_open_browser(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_surfaces_open(true, cx);
+        self.add_browser_surface(Some(url), window, cx);
+    }
+    /// Plan windows for this device: Settings → Usage meters and the
+    /// composer's tachometer read this cache.
+    pub fn fixture_demo_accounts(
+        &mut self,
+        snapshot: zeron_proto::AgentAccountsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(None, snapshot);
+        cx.set_global(crate::settings::accounts::AccountsSnapshotCache(cache));
+        cx.notify();
+    }
+    /// Settings → Usage with a history the engine would have sent.
+    pub fn fixture_demo_usage(
+        &mut self,
+        history: zeron_proto::UsageHistory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage_page.is_none() {
+            let state = self.state.clone();
+            self.usage_page = Some(cx.new(|cx| crate::usage_cockpit::UsagePage::new(state, cx)));
+        }
+        if let Some(page) = self.usage_page.clone() {
+            let view = page.read(cx).fixture_history();
+            view.update(cx, |view, cx| view.fixture_set_data(history, cx));
+        }
+        self.open_settings(SettingsSection::Usage, cx);
+    }
+    /// Settings → Import with what a scan of this Mac would have found.
+    pub fn fixture_demo_import(
+        &mut self,
+        previews: Vec<zeron_proto::chat_import::ChatImportPreview>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_page.is_none() {
+            let state = self.state.clone();
+            self.import_page = Some(cx.new(|cx| ImportPage::new(state, cx)));
+        }
+        if let Some(page) = self.import_page.clone() {
+            page.update(cx, |page, cx| page.fixture_previews(previews, cx));
+        }
+        self.open_settings(SettingsSection::Import, cx);
+    }
+    pub fn fixture_demo_close_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_settings(cx);
+    }
+    /// The composer's access-mode menu, as a click on its chip opens it.
+    pub fn fixture_demo_access_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.fixture_open_picker(crate::pickers::PickerKind::Access, window, cx)
+        });
+    }
+    /// Hide the session card again.
+    pub fn fixture_demo_hide_session_info(&mut self, cx: &mut Context<Self>) {
+        self.settings.session_info_hidden = true;
+        self.session_info_overlay = false;
+        cx.notify();
+    }
+    /// Close the right pane (preview, pull request) before the next beat.
+    pub fn fixture_demo_close_pane(&mut self, cx: &mut Context<Self>) {
+        self.set_surfaces_open(false, cx);
+    }
+    /// Open a session as a sidebar click would.
+    pub fn fixture_demo_open_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        self.open_chat(chat_id.to_string(), cx);
+    }
+    /// The session card with its Usage section: the account windows come
+    /// from `fixture_demo_accounts`, the context window from here.
+    pub fn fixture_demo_session_usage(
+        &mut self,
+        context: zeron_proto::ContextUsage,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .update(cx, |state, _| state.context_usage = Some(context));
+        self.show_session_info(cx);
+        cx.notify();
+    }
+    /// Settings → Providers with the ACP registry listed, scrolled down `scroll`.
+    pub fn fixture_demo_providers(
+        &mut self,
+        registry: zeron_proto::AcpRegistrySnapshot,
+        scroll: f32,
+        cx: &mut Context<Self>,
+    ) {
+        // Opening recreates the page, so fill it after.
+        self.open_settings(SettingsSection::Harnesses, cx);
+        if self.harnesses_page.is_none() {
+            let state = self.state.clone();
+            self.harnesses_page = Some(cx.new(|cx| HarnessesPage::new(state, cx)));
+        }
+        if let Some(page) = self.harnesses_page.clone() {
+            page.update(cx, |page, cx| page.fixture_registry(registry, scroll, cx));
+        }
+    }
+    /// Settings → Devices with saved servers that answered their check:
+    /// `(user@host, hostname, version, uptime seconds)`.
+    pub fn fixture_demo_servers(
+        &mut self,
+        servers: Vec<(String, String, String, u64)>,
+        scroll: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.devices_page.is_none() {
+            let state = self.state.clone();
+            self.devices_page = Some(cx.new(|cx| DevicesPage::new(state, cx)));
+        }
+        if let Some(page) = self.devices_page.clone() {
+            page.update(cx, |page, cx| page.fixture_servers(servers, scroll, cx));
+        }
+        self.open_settings(SettingsSection::Devices, cx);
+    }
+    /// Cmd-click these sidebar rows: the bulk bar shows for the selection.
+    pub fn fixture_demo_select_rows(&mut self, ids: &[&str], cx: &mut Context<Self>) {
+        let _ = self.sidebar_selection.clear();
+        for id in ids {
+            self.sidebar_selection.toggle(id);
+        }
+        self.sidebar_selection_origin = self.state.read(cx).selected_chat.clone();
+        cx.notify();
+    }
+    /// Scroll the open pull request page down `y` points.
+    pub fn fixture_demo_pull_request_scroll(&mut self, y: f32, cx: &mut Context<Self>) {
+        if let Some(tab) = self.chat_pull_requests.get(&self.chat_pull_request_seq) {
+            tab.page
+                .update(cx, |page, cx| page.fixture_demo_scroll(y, cx));
+        }
+    }
+    /// The sidebar's Zoomies section reads this snapshot (no engine needed).
+    pub fn fixture_demo_zoomies(
+        &mut self,
+        snapshot: zeron_proto::agents::AgentsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.zoomies_feed
+            .update(cx, |feed, cx| feed.set_snapshot_for_test(snapshot, cx));
+    }
+    /// Home; `zoomie` flips the composer into Zoomie mode (the ⚡ chip).
+    pub fn fixture_demo_zoomie_composer(&mut self, zoomie: bool, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_chat.is_some() {
+            self.set_surfaces_open(false, cx);
+            self.open_new_session(None, cx);
+        }
+        self.composer
+            .update(cx, |composer, cx| composer.set_zoomie_mode(zoomie, cx));
+    }
+    /// Type into the composer's prompt (`Some`) or Zoomie When field.
+    pub fn fixture_demo_zoomie_text(
+        &mut self,
+        prompt: Option<&str>,
+        when: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |composer, cx| {
+            if let Some(prompt) = prompt {
+                let prompt = prompt.to_string();
+                composer
+                    .input
+                    .update(cx, |input, cx| input.set_text(prompt, cx));
+            }
+            if let Some(when) = when {
+                composer.fixture_zoomie_when(when, cx);
+            }
+            cx.notify();
+        });
+    }
+    /// Send in Zoomie mode: "Creating…", then the created toast.
+    pub fn fixture_demo_zoomie_send(
+        &mut self,
+        agent: Option<zeron_proto::agents::AgentSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |composer, cx| match agent {
+            None => composer.fixture_zoomie_creating(cx),
+            Some(agent) => composer.fixture_zoomie_created(agent, cx),
+        });
+    }
+    /// The active chat's agent preview tab, mid-action ("Agent is using the
+    /// preview"), as the `preview_*` tools would open it.
+    pub fn fixture_demo_agent_preview(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_chat.is_empty() {
+            return;
+        }
+        self.set_surfaces_open(true, cx);
+        let chat_id = self.active_chat.clone();
+        let id = self.add_browser_surface_for(&chat_id, Some(url), true, true, window, cx);
+        if let Some(browser) = self.browsers.get(&id).cloned() {
+            browser.update(cx, |browser, cx| {
+                browser.mark_agent_tab(cx);
+                browser.agent_activity(true, cx);
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod settings_modal_regressions {
     use super::*;
@@ -18920,6 +20319,45 @@ mod settings_modal_regressions {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn the_inbox_is_a_route_with_history_and_opening_an_item_lands_in_its_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        init_settings_test(settings::UiSettings::default(), dir.path(), cx);
+        let window = cx.add_window(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            Shell::new(
+                state,
+                EngineBootConfig {
+                    data_dir: dir.path().into(),
+                    ipc_port: 0,
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: zeron_proto::HarnessId::Mock,
+                },
+                cx,
+            )
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.open_inbox(cx);
+                assert_eq!(shell.route, Route::Inbox);
+                assert_eq!(shell.nav.current(), &NavEntry::Inbox);
+                assert!(shell.inbox_focus_pending);
+                shell.open_chat("chat-1".into(), cx);
+                assert_eq!(shell.route, Route::Chat);
+                shell.navigate_back(cx);
+                assert_eq!(shell.route, Route::Inbox);
+                shell.open_settings(SettingsSection::General, cx);
+                shell.close_settings(cx);
+                assert_eq!(shell.route, Route::Inbox);
+            })
+            .unwrap();
+    }
+
     fn init_settings_test(
         saved: settings::UiSettings,
         dir: &std::path::Path,
@@ -19006,7 +20444,9 @@ mod settings_modal_regressions {
             ("settings/appshots", SettingsSection::Appshots),
             ("settings/archived", SettingsSection::Archived),
             ("settings/always-on", SettingsSection::AlwaysOn),
+            ("settings/zoomies", SettingsSection::AlwaysOn),
             ("settings/import", SettingsSection::Import),
+            ("settings/usage", SettingsSection::Usage),
         ] {
             assert_eq!(
                 settings_open_route(route, remembered),
@@ -19074,6 +20514,105 @@ mod settings_modal_regressions {
             (Route::Chat, Some("newer".into()))
         );
         assert_eq!(press(&keymap.new_session), (Route::Chat, None));
+    }
+
+    /// An AZERTY Mac types ⌘& on the key AppKit reads as ⌘1, and ⌘⇧& — which
+    /// gpui reports as a literal ⌘1 — is no shortcut there. Bound in US keys
+    /// only, Jump to session 1 answered the second and not the first.
+    #[gpui::test]
+    fn azerty_jumps_from_the_key_appkit_reads_as_cmd_1(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        init_settings_test(settings::UiSettings::default(), dir.path(), cx);
+        let window = cx.add_window(|_, cx| {
+            let mut shell = test_shell(dir.path(), cx);
+            shell.settings.sidebar_organization = SidebarOrganization::InOneList;
+            shell.state.update(cx, |state, _| {
+                state.workspace_scope = Some(WorkspaceScope::Local);
+                state.local_device_id = Some("local".into());
+                state.chats = ["older", "newer"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, id)| {
+                        serde_json::from_value(serde_json::json!({
+                            "id": id, "title": id, "deviceId": "local", "archived": false,
+                            "createdAt": Utc::now() - chrono::Duration::minutes(10 - ix as i64),
+                        }))
+                        .unwrap()
+                    })
+                    .collect();
+                state.selected_chat = Some("older".into());
+            });
+            shell
+        });
+        // `Shell::new` bound the keymap against the test platform, which has
+        // no layout table; localize it as an AZERTY Mac's `apply_keymap` does.
+        cx.run_until_parked();
+        cx.update(|cx| localize_key_bindings(cx, &settings::azerty_key_equivalents()));
+        let mut press = |combo: &str| {
+            cx.simulate_keystrokes(window.into(), &platform_combo(combo));
+            window
+                .read_with(cx, |shell, cx| shell.state.read(cx).selected_chat.clone())
+                .unwrap()
+        };
+        assert_eq!(press("mod-1"), Some("older".into()));
+        assert_eq!(press("mod-&"), Some("newer".into()));
+    }
+
+    /// Localizing moves exactly the bindings whose key the layout relocates —
+    /// Godspeed's and gpui-base's alike — and keeps the rest, in order.
+    #[gpui::test]
+    fn azerty_keymap_moves_only_relocated_keys(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        init_settings_test(settings::UiSettings::default(), dir.path(), cx);
+        let keymap = KeymapConfig::default();
+        cx.update(|cx| apply_keymap(cx, &keymap, ComposerSendBehavior::default()));
+        let azerty = settings::azerty_key_equivalents();
+        let sources = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings()
+                    .map(|binding| {
+                        let keys = binding
+                            .keystrokes()
+                            .iter()
+                            .map(|keystroke| keystroke.inner().unparse())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        (binding.action().name(), keys)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = sources(cx);
+        cx.update(|cx| localize_key_bindings(cx, &azerty));
+        let after = sources(cx);
+        assert_eq!(before.len(), after.len());
+        for ((action, us), (localized_action, localized)) in before.iter().zip(&after) {
+            assert_eq!(action, localized_action, "binding order must hold");
+            let expected = us
+                .split(' ')
+                .map(|keystroke| settings::localize_combo(keystroke, &azerty))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(localized, &expected, "{action}");
+        }
+        let bound = |action: &str| {
+            after
+                .iter()
+                .filter(|(name, _)| *name == action)
+                .map(|(_, keys)| keys.as_str())
+                .collect::<Vec<_>>()
+        };
+        let primary = platform_combo("mod");
+        // Every jump slot shares the action name: slot 1 now sits on &, and
+        // none stays on the literal 1 that AZERTY types only with Shift.
+        let jumps = bound(JumpSession(0).name());
+        assert!(jumps.contains(&format!("{primary}-&").as_str()));
+        assert!(!jumps.contains(&format!("{primary}-1").as_str()));
+        assert!(bound(OpenModelPicker.name()).contains(&format!("{primary}-:").as_str()));
+        assert!(bound(crate::browser::Back.name()).contains(&format!("{primary}-^").as_str()));
+        assert!(bound(ToggleSidebar.name()).contains(&format!("{primary}-b").as_str()));
     }
 
     #[gpui::test]

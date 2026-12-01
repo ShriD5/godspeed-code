@@ -33,6 +33,10 @@ pub enum RowKind {
     Image,
     Working,
     Visual,
+    /// A finished turn's receipt line (expands into its details).
+    Receipt,
+    /// A sub-session's summary card (the app paints it in the widget rect).
+    ChildCard,
 }
 
 /// A user message awaiting its host echo (client-minted id = the echo's id).
@@ -84,6 +88,13 @@ pub(crate) struct Chip {
     pub text: PText,
 }
 
+/// A turn receipt: the one-liner, and key/value details when expanded.
+pub(crate) struct ReceiptRow {
+    pub summary: PText,
+    pub lines: Vec<(PText, PText)>,
+    pub expanded: bool,
+}
+
 // Cores are built once and shared behind Arc; boxing variants only adds a hop.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Content {
@@ -95,6 +106,9 @@ pub(crate) enum Content {
     Working { since_ms: Option<i64>, streaming: bool },
     /// An agent visual: its height comes from its worker.
     Visual(Arc<crate::visual::VisualSlot>),
+    Receipt(ReceiptRow),
+    /// A sub-session's card: `lines` text lines tall, painted by the app.
+    Child { chat_id: String, lines: u32 },
 }
 
 /// A width-independent row: identity, top gap class and prepared content.
@@ -144,7 +158,13 @@ pub(crate) mod geom {
     pub const CHIP_LINE: f32 = 32.0;
     pub const IMAGE: f32 = 260.0;
     pub const WORKING: f32 = 36.0;
+    pub const RECEIPT_LINE: f32 = 28.0;
     pub const VISUAL_LOADING: f32 = 18.0;
+    /// Sub-session cards: padding above and below the text, one text line.
+    pub const CHILD_PAD: f32 = 12.0;
+    pub const CHILD_LINE: f32 = 20.0;
+    /// A card never claims more than this many lines.
+    pub const CHILD_MAX_LINES: u32 = 10;
 }
 
 impl Gap {
@@ -191,6 +211,26 @@ pub(crate) struct RowBuilder {
     /// Visual rows' links to their workers, by visual id (kept across
     /// rebuilds: the worker holds the same slot).
     pub visual_slots: HashMap<String, Arc<crate::visual::VisualSlot>>,
+    /// Receipt rows by anchor entry: (turn fingerprint, expanded, row).
+    receipts: HashMap<String, (u64, bool, Arc<RowCore>)>,
+    /// Sub-session card rows by chat id: (line count, row).
+    children: HashMap<String, (u32, Arc<RowCore>)>,
+}
+
+/// Where each sub-session card goes: `(entry index it follows, slot)`, in
+/// transcript order. A card follows the last entry written at or before the
+/// sub-session started (the desktop's `anchor_entry`); one older than every
+/// entry follows the first. Without entries every card follows "entry 0".
+pub(crate) fn anchor_children<'a>(entries: &[Arc<SessionMessageEntry>], slots: &'a [super::ChildCardSlot]) -> Vec<(usize, &'a super::ChildCardSlot)> {
+    let mut out: Vec<(usize, &super::ChildCardSlot)> = slots
+        .iter()
+        .map(|slot| {
+            let at = entries.iter().rposition(|e| e.created_at <= slot.created_at_ms).unwrap_or(0);
+            (at, slot)
+        })
+        .collect();
+    out.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.created_at_ms.cmp(&y.created_at_ms)).then_with(|| x.chat_id.cmp(&y.chat_id)));
+    out
 }
 
 pub(crate) fn quick_hash(s: &str) -> u64 {
@@ -205,12 +245,20 @@ pub(crate) fn quick_hash(s: &str) -> u64 {
 
 impl RowBuilder {
     /// Rows for `input`, reusing every row whose source is unchanged.
-    pub fn build(&mut self, ctx: &mut Ctx, input: &TranscriptInput) -> Vec<Placed> {
-        let mut out: Vec<Placed> = Vec::with_capacity(self.entries.len() * 2 + 4);
+    pub fn build(&mut self, ctx: &mut Ctx, input: &TranscriptInput, children: &[super::ChildCardSlot]) -> Vec<Placed> {
+        let mut out: Vec<Placed> = Vec::with_capacity(self.entries.len() * 2 + children.len() + 4);
+        let anchored = anchor_children(&input.entries, children);
+        let mut next_child = 0usize;
+        let mut live_children: HashSet<String> = HashSet::new();
         let mut live_entries: HashSet<&str> = HashSet::with_capacity(input.entries.len());
         let mut live_parts: HashSet<String> = HashSet::new();
         let mut prev_role: Option<MessageRole> = None;
-        for entry in &input.entries {
+        let mut turn_start = 0usize;
+        let mut live_receipts: HashSet<String> = HashSet::new();
+        for (ix, entry) in input.entries.iter().enumerate() {
+            if entry.role == MessageRole::User {
+                turn_start = ix;
+            }
             live_entries.insert(entry.id.as_str());
             let first = out.is_empty();
             let sig = self.entry_sig(entry, first, prev_role);
@@ -245,7 +293,32 @@ impl RowBuilder {
                 prev_role = Some(entry.role);
             }
             out.extend(rows);
+            // A turn's receipt follows its last reply (desktop placement).
+            let ends_turn = entry.role != MessageRole::User
+                && input.entries.get(ix + 1).is_none_or(|next| next.role == MessageRole::User);
+            if ends_turn && let Some(core) = self.receipt_row(ctx, &input.entries[turn_start..=ix]) {
+                live_receipts.insert(entry.id.clone());
+                out.push(Placed { core, gap: Gap::Block });
+            }
+            // Sub-session cards started after this entry (and before the next).
+            while let Some((at, slot)) = anchored.get(next_child).copied()
+                && at <= ix
+            {
+                next_child += 1;
+                live_children.insert(slot.chat_id.clone());
+                let core = self.child_row(slot);
+                out.push(Placed { core, gap: Gap::Block });
+            }
         }
+        // No entries yet (a fresh conductor): the cards still show.
+        for (_, slot) in &anchored[next_child..] {
+            live_children.insert(slot.chat_id.clone());
+            let core = self.child_row(slot);
+            let gap = if out.is_empty() { Gap::First } else { Gap::Block };
+            out.push(Placed { core, gap });
+        }
+        self.children.retain(|id, _| live_children.contains(id));
+        self.receipts.retain(|id, _| live_receipts.contains(id));
         self.entries.retain(|id, _| live_entries.contains(id.as_str()));
         self.parts.retain(|id, _| live_parts.contains(id));
         self.thoughts.retain(|id, _| live_parts.contains(id));
@@ -301,6 +374,84 @@ impl RowBuilder {
     pub fn invalidate(&mut self, key: u64) {
         self.entries.retain(|_, s| !s.rows.iter().any(|p| p.core.key == key));
         self.pending.retain(|_, (_, row)| row.key != key);
+        self.receipts.retain(|_, (_, _, row)| row.key != key);
+        self.children.retain(|_, (_, row)| row.key != key);
+    }
+
+    /// A sub-session's card row, rebuilt only when its height changes (status
+    /// and text repaint natively inside the same rect).
+    fn child_row(&mut self, slot: &super::ChildCardSlot) -> Arc<RowCore> {
+        let lines = slot.lines.clamp(1, geom::CHILD_MAX_LINES);
+        if let Some((cached, row)) = self.children.get(&slot.chat_id)
+            && *cached == lines
+        {
+            return row.clone();
+        }
+        let core = Arc::new(RowCore {
+            key: row_key(&format!("child#{}", slot.chat_id)),
+            version: next_version(),
+            kind: RowKind::ChildCard,
+            entry_id: Arc::from(""),
+            content: Content::Child { chat_id: slot.chat_id.clone(), lines },
+            copy_text: String::new(),
+        });
+        self.children.insert(slot.chat_id.clone(), (lines, core.clone()));
+        core
+    }
+
+    /// The receipt row closing `turn`, cached by the turn's fingerprint and
+    /// its open state. `None` until the host stamps the finished turn.
+    fn receipt_row(&mut self, ctx: &mut Ctx, turn: &[Arc<SessionMessageEntry>]) -> Option<Arc<RowCore>> {
+        let anchor = turn.last()?.id.clone();
+        let key = row_key(&format!("{anchor}#receipt"));
+        let expanded = self.expanded.contains(&key);
+        let print = super::receipt::fingerprint(turn);
+        if let Some((cached, open, row)) = self.receipts.get(&anchor)
+            && *cached == print
+            && *open == expanded
+        {
+            return Some(row.clone());
+        }
+        let receipt = super::receipt::assemble(turn)?;
+        let summary = super::receipt::summary(&receipt);
+        let details = super::receipt::details(&receipt);
+        let (size, lh) = TYPE.small;
+        let lh = ctx.typo.px(lh);
+        let sans = ctx.typo.style(Family::Sans, Weight::Medium, false, size);
+        let mono = ctx.typo.style(Family::Mono, Weight::Regular, false, size - 1.0);
+        let lines = if expanded {
+            details
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        prepare_plain(ctx, k, sans, lh, ColorRole::TextTertiary, WhiteSpace::Pre),
+                        prepare_plain(ctx, v, mono, lh, ColorRole::TextSecondary, WhiteSpace::Pre),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut copy = summary.clone();
+        if expanded {
+            for (k, v) in &details {
+                copy.push_str(&format!("\n{}: {}", k.trim(), v));
+            }
+        }
+        let core = Arc::new(RowCore {
+            key,
+            version: next_version(),
+            kind: RowKind::Receipt,
+            entry_id: Arc::from(anchor.as_str()),
+            content: Content::Receipt(ReceiptRow {
+                summary: prepare_plain(ctx, &summary, sans, lh, ColorRole::TextTertiary, WhiteSpace::Pre),
+                lines,
+                expanded,
+            }),
+            copy_text: copy,
+        });
+        self.receipts.insert(anchor, (print, expanded, core.clone()));
+        Some(core)
     }
 
     /// Context outside the entry that changes its rows (gaps only).
@@ -446,6 +597,11 @@ impl RowBuilder {
                             let text = format!("Forked from {source_title}");
                             rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, id, "arrow.triangle.branch", ColorRole::TextTertiary, &text)), gap });
                         }
+                        MessagePart::Compaction { id, error, .. } => {
+                            let gap = gap_for(&rows, false);
+                            let text = zeron_doc::compaction_label(error.as_deref());
+                            rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, id, "archivebox", ColorRole::TextTertiary, &text)), gap });
+                        }
                         _ => {}
                     }
                 }
@@ -484,6 +640,8 @@ impl RowBuilder {
                 .map(|(_, core)| core.clone());
             let core = reuse.unwrap_or_else(|| {
                 let id = format!("{pkey}.{bi}");
+                // Each block is its own row: its formulas share one budget.
+                ctx.math_area = 0.0;
                 let content = prepare_block(ctx, &block.block, 0, false);
                 Arc::new(RowCore {
                     key: row_key(&id),
@@ -661,6 +819,7 @@ fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, l
             pad_start: pad.0,
             pad_end: pad.1,
             atomic,
+            inline_box: None,
         });
         paints.push(super::markdown::SpanPaint {
             color: ColorRole::Text,
@@ -701,6 +860,7 @@ fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, l
         links,
         chip: ((lh - chip_h) / 2.0, chip_h),
         badges,
+        math: Vec::new(),
     }
 }
 
@@ -775,6 +935,47 @@ pub(crate) fn place_row(
             let h = visual.unwrap_or(px.v(VISUAL_LOADING));
             if let Some(out) = out {
                 out.widget(WidgetKind::Visual { id: slot.id.clone() }, (x, top, cw, h), None);
+            }
+            h
+        }
+        Content::Receipt(r) => {
+            let line = px.v(RECEIPT_LINE);
+            let s = px.v(14.0);
+            let text_x = x + px.v(22.0);
+            if let Some(out) = out.as_deref_mut() {
+                out.widget(
+                    WidgetKind::Icon { name: "receipt".into(), color: ColorRole::TextTertiary },
+                    (x, top + (line - s) / 2.0, s, s),
+                    None,
+                );
+                let chevron = if r.expanded { "chevron.up" } else { "chevron.down" };
+                let cw_text = r.summary.p.max_content_width().ceil().min(cw - px.v(44.0));
+                out.widget(
+                    WidgetKind::Icon { name: chevron.into(), color: ColorRole::TextTertiary },
+                    (text_x + cw_text + px.v(6.0), top + (line - px.v(10.0)) / 2.0, px.v(10.0), px.v(10.0)),
+                    None,
+                );
+                place_text_lines(&r.summary, text_x, top + (line - r.summary.lh) / 2.0, cw - px.v(44.0), 1, px, out);
+            }
+            let mut y = top + line;
+            for (k, v) in &r.lines {
+                if let Some(out) = out.as_deref_mut() {
+                    let vw = v.p.max_content_width().ceil().min(cw * 0.6);
+                    place_text_lines(k, text_x, y, (cw - px.v(22.0) - vw - px.v(10.0)).max(20.0), 1, px, out);
+                    place_text_lines(v, x + cw - vw, y, vw, 1, px, out);
+                }
+                y += k.lh;
+            }
+            let h = y - top + if r.lines.is_empty() { 0.0 } else { px.v(6.0) };
+            if let Some(out) = out {
+                out.widget(WidgetKind::Disclosure { expanded: r.expanded }, (x, top, cw, line), None);
+            }
+            h
+        }
+        Content::Child { chat_id, lines } => {
+            let h = px.v(CHILD_PAD * 2.0 + CHILD_LINE * *lines as f32);
+            if let Some(out) = out {
+                out.widget(WidgetKind::ChildCard { chat_id: chat_id.clone() }, (x, top, cw, h), None);
             }
             h
         }
@@ -899,16 +1100,24 @@ fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut 
 
 /// Heap held by a row's prepared text (diagnostics; blocks recurse).
 pub(crate) fn content_heap_bytes(content: &Content) -> usize {
+    fn formula_bytes(f: &zatex::Formula) -> usize {
+        f.items.capacity() * std::mem::size_of::<zatex::Item>()
+    }
+    // The side table itself, then each formula's items.
+    fn math_bytes(t: &PText) -> usize {
+        t.math.capacity() * std::mem::size_of::<(usize, zatex::Formula)>() + t.math.iter().map(|(_, f)| formula_bytes(f)).sum::<usize>()
+    }
     fn block(b: &PBlock) -> usize {
         match b {
-            PBlock::Text(t) | PBlock::Heading(t) => t.p.heap_bytes(),
+            PBlock::Text(t) | PBlock::Heading(t) => t.p.heap_bytes() + math_bytes(t),
             PBlock::Code(c) => c.body.p.heap_bytes() + c.source.len() + c.label.as_ref().map_or(0, |l| l.p.heap_bytes()),
+            PBlock::Math(m) => formula_bytes(&m.formula),
             PBlock::Quote(children) => children.iter().map(block).sum(),
             PBlock::List { items, .. } => items
                 .iter()
                 .map(|i| i.children.iter().map(block).sum::<usize>() + i.marker.as_ref().map_or(0, |m| m.p.heap_bytes()))
                 .sum(),
-            PBlock::Table(t) => t.cells.iter().flatten().map(|c| c.p.heap_bytes()).sum(),
+            PBlock::Table(t) => t.cells.iter().flatten().map(|c| c.p.heap_bytes() + math_bytes(c)).sum(),
             PBlock::Rule => 0,
         }
     }
@@ -919,5 +1128,7 @@ pub(crate) fn content_heap_bytes(content: &Content) -> usize {
         Content::Chip(c) => c.text.p.heap_bytes(),
         Content::Image { reference } => reference.len(),
         Content::Working { .. } | Content::Visual(_) => 0,
+        Content::Child { chat_id, .. } => chat_id.len(),
+        Content::Receipt(r) => r.summary.p.heap_bytes() + r.lines.iter().map(|(k, v)| k.p.heap_bytes() + v.p.heap_bytes()).sum::<usize>(),
     }
 }

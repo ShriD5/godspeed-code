@@ -42,6 +42,7 @@ async fn main() {
     let interrupt = CancellationToken::new();
     let (_steer_tx, steering) = mpsc::channel(8);
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt,
         harness: None,
@@ -55,6 +56,7 @@ async fn main() {
         resume: None,
         worktree: None,
         access: None,
+        env: Default::default(),
     };
     let mut harness = OpencodeHarness::new();
     if let Some(exe) = exe {
@@ -130,6 +132,7 @@ async fn main() {
             Ok(AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
+                ..
             }) => {
                 eprintln!("USAGE {input_tokens}/{output_tokens}");
             }

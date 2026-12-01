@@ -21,7 +21,9 @@ pub(crate) enum Frame {
     ControlResponse(ControlResponseFrame),
     /// Where the CLI has taken one of our stdin user messages.
     CommandLifecycle(CommandLifecycleFrame),
-    /// control_cancel_request / anything unknown.
+    /// The CLI withdrew one of its control requests (a PermissionRequest
+    /// hook answered it, say): nothing reads an answer to it any more.
+    ControlCancel(ControlCancelFrame),
     Other,
 }
 
@@ -78,6 +80,14 @@ pub(crate) struct SystemFrame {
     /// absent on subagent-owned background shell tasks.
     #[serde(default)]
     pub subagent_type: Option<String>,
+    /// `task_started`: the task's one-line name, `/<skill>` for a forked
+    /// skill (live-verified 2.1.310).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// `task_started`: the subagent's opening prompt, a forked skill's body.
+    /// A `Value`: a shape we don't expect must not cost the frame.
+    #[serde(default)]
+    pub prompt: Option<Value>,
     /// `background_tasks_changed`: every background task the session holds
     /// now (agents and shells) — the authoritative set, not a delta.
     #[serde(default)]
@@ -135,6 +145,13 @@ pub(crate) struct MessageFrame {
     /// Terse assistant-level error code (`rate_limit`, `billing_error`, …).
     #[serde(default)]
     pub error: Option<String>,
+    /// A user frame the CLI replays (a stdin line or a local command's
+    /// output echoed back), not new conversation.
+    #[serde(default, rename = "isReplay")]
+    pub is_replay: bool,
+    /// The user frame holding a compaction's summary, when the CLI marks it.
+    #[serde(default, rename = "isCompactSummary")]
+    pub is_compact_summary: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,6 +182,9 @@ pub(crate) struct ContentBlock {
     pub kind: String,
     #[serde(default)]
     pub text: String,
+    /// A `thinking` block's (summarized) text.
+    #[serde(default)]
+    pub thinking: String,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -215,9 +235,19 @@ pub(crate) struct RateLimitInfo {
     pub is_using_overage: bool,
     #[serde(rename = "overageInUse", default)]
     pub overage_in_use: bool,
+    /// When the window reopens, in epoch seconds.
+    #[serde(rename = "resetsAt", default)]
+    pub resets_at: Option<f64>,
 }
 
 impl RateLimitInfo {
+    /// [`Self::resets_at`] as a time; tolerates milliseconds.
+    pub fn reset_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let raw = self.resets_at.filter(|v| v.is_finite() && *v > 0.0)?;
+        let secs = if raw > 1e11 { raw / 1000.0 } else { raw };
+        chrono::DateTime::from_timestamp(secs as i64, 0)
+    }
+
     /// A rejected window that actually blocks the turn: an account spending
     /// provisioned overage keeps running despite the reject.
     pub fn blocks(&self) -> bool {
@@ -265,9 +295,21 @@ pub(crate) struct UsageBody {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// Prompt-cache traffic, reported apart from `input_tokens` (absent on
+    /// older CLIs).
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 /// A CLI→client control request (`can_use_tool` is the one we act on).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ControlCancelFrame {
+    #[serde(default)]
+    pub request_id: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ControlRequestFrame {
     #[serde(default)]
@@ -336,6 +378,7 @@ pub(crate) fn parse_frame(line: &str) -> Result<Frame, serde_json::Error> {
         "control_request" => Frame::ControlRequest(serde_json::from_value(value)?),
         "control_response" => Frame::ControlResponse(serde_json::from_value(value)?),
         "command_lifecycle" => Frame::CommandLifecycle(serde_json::from_value(value)?),
+        "control_cancel_request" => Frame::ControlCancel(serde_json::from_value(value)?),
         _ => Frame::Other,
     };
     Ok(frame)
@@ -550,6 +593,12 @@ mod tests {
                 assert_eq!(f.subtype, "init");
                 assert_eq!(f.session_id, "s1");
             }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        match parse_frame(r#"{"type":"control_cancel_request","request_id":"cr-7"}"#)
+            .expect("parses")
+        {
+            Frame::ControlCancel(f) => assert_eq!(f.request_id, "cr-7"),
             other => panic!("unexpected frame: {other:?}"),
         }
         assert!(matches!(

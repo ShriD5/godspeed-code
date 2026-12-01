@@ -826,6 +826,33 @@ pub fn line_anchor(line: &DiffLine) -> Option<(CommentSide, u32)> {
 // Resolution + states (pure)
 // ---------------------------------------------------------------------------
 
+/// A chat on another device, as a `WatchCheckoutDiffs` asks for it: its host, and
+/// the chat, whose checkout that host only scans while it's being looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteDiffWatch {
+    pub device: String,
+    pub chat: String,
+}
+
+impl RemoteDiffWatch {
+    /// The watch for `chat`, when it isn't this device's.
+    pub(crate) fn of(chat: &Chat, local_device: Option<&str>) -> Option<Self> {
+        (local_device != Some(chat.device_id.as_str())).then(|| Self {
+            device: chat.device_id.clone(),
+            chat: chat.id.clone(),
+        })
+    }
+
+    pub(crate) fn params(watch: Option<&Self>) -> serde_json::Value {
+        match watch {
+            Some(watch) => {
+                serde_json::json!({ "targetDeviceId": watch.device, "chatId": watch.chat })
+            }
+            None => serde_json::json!({}),
+        }
+    }
+}
+
 /// The diff shown for a chat: `checkout_id` match first, then device+cwd,
 /// then cwd alone (§1.11).
 pub fn resolve_diff<'a>(diffs: &'a [CheckoutDiff], chat: &Chat) -> Option<&'a CheckoutDiff> {
@@ -1705,7 +1732,7 @@ pub struct Changes {
     /// `Some(id)` = a remote chat's host (relay-forwarded). The stream only
     /// carries the TARGET device's checkouts, so a selection change onto a
     /// chat hosted elsewhere tears the watch down and re-subscribes.
-    watch_target: Option<String>,
+    watch_target: Option<RemoteDiffWatch>,
     watch_task: Option<Task<()>>,
     parsed: Option<ParsedDiff>,
     parse_task: Option<Task<()>>,
@@ -1875,6 +1902,14 @@ impl Changes {
         changes
     }
 
+    /// A Diff tab that opens on *Branch changes* (the scope menu still
+    /// switches it).
+    pub fn for_branch(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let mut changes = Self::new(state, cx);
+        changes.scope = DiffScope::Branch;
+        changes
+    }
+
     /// A dedicated History surface. It shares the commit-opening event path
     /// with diffs, but is never offered as an item in a Diff tab's scope menu.
     pub fn for_history(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -1885,6 +1920,10 @@ impl Changes {
 
     pub fn is_history(&self) -> bool {
         self.scope == DiffScope::History
+    }
+
+    pub fn commit(&self) -> Option<&GitHistoryCommit> {
+        self.commit.as_ref()
     }
 
     /// A diff tab (not a commit pin or History) — it can host the git strip.
@@ -1961,7 +2000,12 @@ impl Changes {
     /// Retries with a flat 2 s delay if the stream fails or ends; the last
     /// content stays visible under an error banner meanwhile.
     pub fn ensure_watch(&mut self, cx: &mut Context<Self>) {
-        let target = self.desired_target(cx);
+        let target = {
+            let state = self.state.read(cx);
+            state
+                .selected_chat_row()
+                .and_then(|chat| RemoteDiffWatch::of(chat, state.local_device_id.as_deref()))
+        };
         if self.started && self.watch_target == target {
             return;
         }
@@ -1982,23 +2026,16 @@ impl Changes {
 
     fn spawn_watch(
         engine: EngineHandle,
-        target: Option<String>,
+        target: Option<RemoteDiffWatch>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let mut params = serde_json::Map::new();
-                if let Some(target) = &target {
-                    params.insert(
-                        "targetDeviceId".into(),
-                        serde_json::Value::String(target.clone()),
-                    );
-                }
                 let subscribed = engine
                     .client()
                     .subscribe(
                         methods::WATCH_CHECKOUT_DIFFS,
-                        serde_json::Value::Object(params),
+                        RemoteDiffWatch::params(target.as_ref()),
                     )
                     .await;
                 match subscribed {
@@ -2042,6 +2079,20 @@ impl Changes {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
             }
         })
+    }
+
+    /// `(additions, deletions)` of `chat`'s checkout, when this pane already
+    /// watches the device hosting it (`local_device` stands for no target).
+    pub fn diff_stats_for(&self, chat: &Chat, local_device: Option<&str>) -> Option<(u32, u32)> {
+        let watched = self
+            .watch_target
+            .as_ref()
+            .map(|watch| watch.device.as_str())
+            .or(local_device)?;
+        if !self.started || watched != chat.device_id {
+            return None;
+        }
+        resolve_diff(&self.diffs, chat).map(|diff| (diff.additions, diff.deletions))
     }
 
     fn resolved(&self, cx: &App) -> Option<CheckoutDiff> {
@@ -6122,18 +6173,8 @@ rename to new_name.rs
     /// Uses the native font backend, not TestAppContext's simulated metrics.
     #[test]
     fn native_diff_font_geometry() {
-        // Windows headless mode uses NoopTextSystem. This regression needs
-        // actual DirectWrite metrics, as it does CoreText/fontconfig elsewhere.
-        let platform = gpui_platform::current_platform(!cfg!(windows));
-        let text_system =
-            gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform.text_system())));
-        text_system
-            .add_fonts(
-                crate::typography::bundled_font_faces()
-                    .map(std::borrow::Cow::Borrowed)
-                    .collect(),
-            )
-            .unwrap();
+        // This regression needs actual DirectWrite/CoreText/fontconfig metrics.
+        let (_native, text_system) = crate::typography::native_text_system();
         let mut theme = Theme::dark();
         theme.font_mono = "Geist".into();
         let wide = "W".repeat(100);
@@ -6336,6 +6377,8 @@ rename to new_name.rs
             harness_session_id: None,
             harness_session_cwd: None,
             parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
             space_id: None,
             last_seen_at: None,
             room_gen: None,
@@ -6362,6 +6405,19 @@ rename to new_name.rs
         assert!(resolve_diff(&diffs, &c).is_none());
         let c = chat(None, "dev-a", Some("/elsewhere"));
         assert!(resolve_diff(&diffs, &c).is_none());
+    }
+
+    #[test]
+    fn a_remote_chats_diff_watch_names_the_chat_to_its_host() {
+        let mut remote = chat(None, "dev-b", Some("/repo"));
+        remote.id = "chat-b".into();
+        assert_eq!(RemoteDiffWatch::of(&remote, Some("dev-b")), None);
+        let watch = RemoteDiffWatch::of(&remote, Some("dev-a")).unwrap();
+        assert_eq!(
+            RemoteDiffWatch::params(Some(&watch)),
+            serde_json::json!({ "targetDeviceId": "dev-b", "chatId": "chat-b" })
+        );
+        assert_eq!(RemoteDiffWatch::params(None), serde_json::json!({}));
     }
 
     #[test]

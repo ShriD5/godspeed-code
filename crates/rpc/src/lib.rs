@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 mod client;
 pub mod device_room;
 mod server;
+mod ws;
 
 pub use client::{RpcClient, RpcSubscription, connect_ws};
 pub use device_room::{
@@ -51,6 +52,19 @@ pub mod methods {
     pub const SET_TITLE_SETTINGS: &str = "SetTitleSettings";
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
     pub const LIST_MODELS: &str = "ListModels";
+    /// Settings → Providers → "More agents": the ACP registry as the target
+    /// device sees it (`{ force? }` → `AcpRegistrySnapshot`).
+    pub const LIST_ACP_REGISTRY: &str = "ListAcpRegistry";
+    /// Install or update one registry agent (`{ agentId }` → snapshot).
+    pub const INSTALL_ACP_AGENT: &str = "InstallAcpAgent";
+    pub const UNINSTALL_ACP_AGENT: &str = "UninstallAcpAgent";
+    /// Named provider instances on the target device (`→ [ProviderInstance]`;
+    /// secret env values are never included).
+    pub const LIST_PROVIDER_INSTANCES: &str = "ListProviderInstances";
+    /// `{ instance }` → the device's instances after the save.
+    pub const SAVE_PROVIDER_INSTANCE: &str = "SaveProviderInstance";
+    /// `{ harness, id }` → the device's instances after the delete.
+    pub const DELETE_PROVIDER_INSTANCE: &str = "DeleteProviderInstance";
     pub const LIST_SKILLS: &str = "ListSkills";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
@@ -153,11 +167,31 @@ pub mod methods {
     pub const PREVIEW_CHAT_IMPORT: &str = "PreviewChatImport";
     /// `ChatImportRequest` → stream of `ChatImportProgress`, ending in `summary`.
     pub const RUN_CHAT_IMPORT: &str = "RunChatImport";
+    // Message search (ControlRpc, relay-forwardable — each engine answers
+    // from its own local message index).
+    /// `SearchMessagesRequest` → `SearchMessagesResult`.
+    pub const SEARCH_MESSAGES: &str = "SearchMessages";
+    /// Tokens and estimated API cost over a range, from this engine's usage
+    /// index (`UsageHistoryRequest` → `UsageHistory`). IPC-only: it reads
+    /// this device's agent logs.
+    pub const GET_USAGE_HISTORY: &str = "GetUsageHistory";
     // Repos / worktrees / folders (ControlRpc, relay-forwardable).
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
     pub const CLONE_REPO: &str = "CloneRepo";
     pub const CREATE_REPO: &str = "CreateRepo";
+    // Adding a project to another device (`zeron_proto::project_transfer`),
+    // all relay-forwardable. The viewport relays files between the engines.
+    /// `ListIgnoredFilesRequest` → `IgnoredFileListing` (on the source).
+    pub const LIST_IGNORED_FILES: &str = "ListIgnoredFiles";
+    /// `ReadProjectFileRequest` → `ProjectFileChunk` (on the source).
+    pub const READ_PROJECT_FILE: &str = "ReadProjectFile";
+    /// `CloneProjectRequest` → stream of `CloneProgress` (on the target).
+    pub const CLONE_PROJECT: &str = "CloneProject";
+    /// `CancelProjectCloneRequest` → `{ cancelled }` (on the target).
+    pub const CANCEL_PROJECT_CLONE: &str = "CancelProjectClone";
+    /// `WriteProjectFileRequest` → `WriteProjectFileOutcome` (on the target).
+    pub const WRITE_PROJECT_FILE: &str = "WriteProjectFile";
     pub const LIST_BRANCHES: &str = "ListBranches";
     pub const LIST_REFS: &str = "ListRefs";
     pub const LIST_GIT_HISTORY: &str = "ListGitHistory";
@@ -197,6 +231,31 @@ pub mod methods {
     pub const DELETE_WORKTREE: &str = "DeleteWorktree";
     /// `{repoPath?}` → `OrphanWorktree[]`: Godspeed worktrees no chat uses.
     pub const LIST_ORPHAN_WORKTREES: &str = "ListOrphanWorktrees";
+    /// `ListWorktreeStorageParams` → `WorktreeStorageEntry[]`: every Godspeed
+    /// worktree on the device with size, activity and cleanup verdict.
+    pub const LIST_WORKTREE_STORAGE: &str = "ListWorktreeStorage";
+    /// `CleanWorktreesParams` → `WorktreeCleanupReport`: delete every
+    /// eligible worktree now (decided afresh; changes are never lost).
+    pub const CLEAN_WORKTREES: &str = "CleanWorktrees";
+    /// `{}` → `WorktreeCleanupSettings`.
+    pub const GET_WORKTREE_CLEANUP_SETTINGS: &str = "GetWorktreeCleanupSettings";
+    /// `WorktreeCleanupSettings` → `WorktreeCleanupSettings`.
+    pub const SET_WORKTREE_CLEANUP_SETTINGS: &str = "SetWorktreeCleanupSettings";
+    /// `{repoPath, target}` → `ResolvedWorktree`: the checkout of the
+    /// repository at a path or on a branch (MCP `create_chat` `worktree`).
+    pub const RESOLVE_WORKTREE: &str = "ResolveWorktree";
+    // Worktree environments: per-project config on the owning engine, and
+    // per-worktree ports and sleep state on the device holding the worktree.
+    /// `{spaceId}` → `WorktreeEnvironmentSnapshot`.
+    pub const GET_WORKTREE_ENVIRONMENT: &str = "GetWorktreeEnvironment";
+    /// `{spaceId, environment}` → `WorktreeEnvironmentSnapshot`.
+    pub const SET_WORKTREE_ENVIRONMENT: &str = "SetWorktreeEnvironment";
+    /// `{path}` → `WorktreeEnvironmentStatus | null`.
+    pub const GET_WORKTREE_STATUS: &str = "GetWorktreeStatus";
+    /// `{path}` → `WorktreeEnvironmentStatus`.
+    pub const SLEEP_WORKTREE: &str = "SleepWorktree";
+    /// `{path, cols?, rows?}` → `WakeWorktreeOutcome | null`.
+    pub const WAKE_WORKTREE: &str = "WakeWorktree";
     // Project Actions are private state on the device that owns the project.
     pub const LIST_PROJECT_ACTIONS: &str = "ListProjectActions";
     pub const UPSERT_PROJECT_ACTION: &str = "UpsertProjectAction";
@@ -222,6 +281,15 @@ pub mod methods {
     pub const GET_CHANGE_REQUEST: &str = "GetChangeRequest";
     pub const POST_CHANGE_REQUEST_COMMENT: &str = "PostChangeRequestComment";
     pub const GET_CHANGE_REQUEST_DIFF: &str = "GetChangeRequestDiff";
+    /// One explicit review / thread / merge / state write on a pull request
+    /// (`zeron_proto::pull_request_actions::ChangeRequestAction`).
+    pub const PERFORM_CHANGE_REQUEST_ACTION: &str = "PerformChangeRequestAction";
+    /// The repository's allowed merge methods and the PR's auto-merge state.
+    pub const GET_CHANGE_REQUEST_MERGE_OPTIONS: &str = "GetChangeRequestMergeOptions";
+    /// Pull request watches on this engine (checks, reviews, conflicts).
+    pub const LIST_PULL_REQUEST_WATCHES: &str = "ListPullRequestWatches";
+    /// Turn one pull request's watch (and its auto-merge toggle) on or off.
+    pub const SET_PULL_REQUEST_WATCH: &str = "SetPullRequestWatch";
     pub const GET_CHECKOUT_DIFF: &str = "GetCheckoutDiff";
     /// Permanently restore one chat-owned checkout to its current HEAD and
     /// remove only its untracked, non-ignored paths.
@@ -239,9 +307,26 @@ pub mod methods {
     pub const UPLOAD_CHUNK: &str = "UploadChunk";
     pub const UPLOAD_COMMIT: &str = "UploadCommit";
     pub const READ_ATTACHMENT_CHUNK: &str = "ReadAttachmentChunk";
+    /// One chunk of an image an agent's reply names in Markdown
+    /// (`![alt](path)`), read only from inside that chat's working folder.
+    pub const READ_CHAT_IMAGE_CHUNK: &str = "ReadChatImageChunk";
     /// Store an agent's HTML page and show it inline in that chat's live
     /// turn (`show_visual`). Local only: the calling agent runs on this device.
     pub const PUBLISH_VISUAL: &str = "PublishVisual";
+    /// Store an image file an agent shows and fold it into that chat's live
+    /// turn as an image part (`show_image`). Local only, like `PublishVisual`.
+    pub const PUBLISH_IMAGE: &str = "PublishImage";
+    /// Agents driving the in-app preview browser (`preview_*` MCP tools,
+    /// `zeron_proto::preview_agent`). All IPC-only: the browser lives in the
+    /// window attached to this engine.
+    /// `PreviewActParams {chatId, action}` → the action's result. Fails with
+    /// `PREVIEW_NEEDS_WINDOW` when no window is attached.
+    pub const PREVIEW_ACT: &str = "PreviewAct";
+    /// A desktop window attaches as the preview driver: a stream of
+    /// `PreviewDriverRequest`s for as long as it stays subscribed.
+    pub const WATCH_PREVIEW_DRIVER: &str = "WatchPreviewDriver";
+    /// The window's answer to one request: `PreviewDriverAnswer` → `{}`.
+    pub const ANSWER_PREVIEW_REQUEST: &str = "AnswerPreviewRequest";
     /// Lazy full-tool-output fetch from the R2 sidecar by doc-resident ref
     /// (chat2-sync A3). Edge-direct from any device — never relay-forwarded.
     pub const FETCH_TOOL_BLOB: &str = "FetchToolBlob";
@@ -281,6 +366,102 @@ pub mod methods {
     pub const LIST_AGENT_RUNS: &str = "ListAgentRuns";
     /// `{ids, read?, archived?}` → `{changed}`.
     pub const MARK_AGENT_RUNS: &str = "MarkAgentRuns";
+
+    // Telegram bot for always-on agents (`zeron_proto::telegram`). Device-
+    // scoped like the agents, so relay-forwardable. No method ever returns
+    // the bot token.
+    /// `{}` → `TelegramStatus`.
+    pub const GET_TELEGRAM: &str = "GetTelegram";
+    /// Stream of `TelegramStatus`: current first, then one per change.
+    pub const WATCH_TELEGRAM: &str = "WatchTelegram";
+    /// `{token}` → `TelegramStatus`. Saves the token and (re)starts the poller.
+    pub const SET_TELEGRAM_TOKEN: &str = "SetTelegramToken";
+    /// `{}` → `TelegramStatus`. Forgets the token and stops the poller.
+    pub const CLEAR_TELEGRAM_TOKEN: &str = "ClearTelegramToken";
+    /// `{}` → `TelegramLinkCode`: a fresh one-time code (the old one dies).
+    pub const CREATE_TELEGRAM_LINK_CODE: &str = "CreateTelegramLinkCode";
+    /// `{chatId}` → `TelegramStatus`.
+    pub const UNLINK_TELEGRAM_CHAT: &str = "UnlinkTelegramChat";
+    /// `{defaults: TelegramDefaults}` → `TelegramStatus`. Applies to chats
+    /// linked from now on.
+    pub const SET_TELEGRAM_DEFAULTS: &str = "SetTelegramDefaults";
+
+    // "Needs you" inbox (`zeron_proto::attention`). Device-scoped like the
+    // chats and agent runs it folds together, so relay-forwardable.
+    /// `{}` → `AttentionSnapshot`.
+    pub const GET_ATTENTION: &str = "GetAttention";
+    /// Stream of `AttentionSnapshot`: current first, then one per change.
+    pub const WATCH_ATTENTION: &str = "WatchAttention";
+    /// `AttentionResponse {itemId, decision}` → `{}`. Approvals only.
+    pub const RESPOND_ATTENTION: &str = "RespondAttention";
+    /// `{itemIds}` → `BatchApproval`. Approves only items that are low-risk
+    /// approvals when the call lands; everything else is skipped.
+    pub const APPROVE_LOW_RISK: &str = "ApproveLowRisk";
+    /// `{itemId}` → `{dismissed}`: mark a finished, failed or timed-out item seen.
+    pub const DISMISS_ATTENTION: &str = "DismissAttention";
+    /// `{}` → `QuestionTimeoutSettings`.
+    pub const GET_QUESTION_TIMEOUT_SETTINGS: &str = "GetQuestionTimeoutSettings";
+    /// `QuestionTimeoutSettings` → `QuestionTimeoutSettings`.
+    pub const SET_QUESTION_TIMEOUT_SETTINGS: &str = "SetQuestionTimeoutSettings";
+    /// `{chatId, timeout: ChatQuestionTimeout | null}` → `QuestionTimeoutSettings`.
+    pub const SET_CHAT_QUESTION_TIMEOUT: &str = "SetChatQuestionTimeout";
+
+    // Conductor (`zeron_proto::conductor`): one long-lived main chat per
+    // folder. Device-scoped like the chats it owns, so relay-forwardable.
+    /// `CreateConductorParams` → `Conductor`. Finds repos in the folder, makes
+    /// their spaces and the main chat.
+    pub const CREATE_CONDUCTOR: &str = "CreateConductor";
+    /// `{}` → `Conductor[]` (archived ones included).
+    pub const LIST_CONDUCTORS: &str = "ListConductors";
+    /// `UpdateConductorParams` → `Conductor`.
+    pub const UPDATE_CONDUCTOR: &str = "UpdateConductor";
+    /// `{id}` → `Conductor`. Adds spaces for repos new to the folder.
+    pub const RESCAN_CONDUCTOR: &str = "RescanConductor";
+    /// `{id}` → `{notes}`.
+    pub const GET_CONDUCTOR_NOTES: &str = "GetConductorNotes";
+    /// `{id, notes}` → `{}`. Refuses notes over `MAX_NOTES_BYTES`.
+    pub const SET_CONDUCTOR_NOTES: &str = "SetConductorNotes";
+    /// `{id}` → `ConductorNode[]`: the main chat and every sub-agent below it.
+    pub const GET_CONDUCTOR_TREE: &str = "GetConductorTree";
+    /// Stream of `Conductor[]`: every conductor row, archived included.
+    pub const WATCH_CONDUCTORS: &str = "WatchConductors";
+    /// `{chatId}` → `ConductorMembership | null`.
+    pub const GET_CONDUCTOR_MEMBERSHIP: &str = "GetConductorMembership";
+
+    // Usage-limit recovery (`zeron_proto::ChatLimit`). Relay-forwardable: the
+    // chat's host device owns the recovery timer and its default.
+    /// `{}` → `LimitRecoverySettings`.
+    pub const GET_LIMIT_RECOVERY_SETTINGS: &str = "GetLimitRecoverySettings";
+    /// `LimitRecoverySettings` → `LimitRecoverySettings`.
+    pub const SET_LIMIT_RECOVERY_SETTINGS: &str = "SetLimitRecoverySettings";
+    /// `{chatId, action: LimitRecoveryAction, resetAt?}` → `{limit: ChatLimit | null}`.
+    pub const SET_CHAT_LIMIT_RECOVERY: &str = "SetChatLimitRecovery";
+    /// `ContinueOnAccountRequest` → `ContinueOnAccountReply`. Forks the chat
+    /// into a new one on another account or provider, on the chat's host
+    /// (whose agent logins it switches).
+    pub const CONTINUE_CHAT_ON_ACCOUNT: &str = "ContinueChatOnAccount";
+
+    // Thread lifecycle (`zeron_proto::ChatLifecycle`). Relay-forwardable: the
+    // host device runs the snooze and auto-settle timer for its chats.
+    /// `{}` → `ChatLifecycleSettings`.
+    pub const GET_CHAT_LIFECYCLE_SETTINGS: &str = "GetChatLifecycleSettings";
+    /// `ChatLifecycleSettings` → `ChatLifecycleSettings`.
+    pub const SET_CHAT_LIFECYCLE_SETTINGS: &str = "SetChatLifecycleSettings";
+
+    // Anonymous usage telemetry (`zeron_proto::telemetry`, docs/PRIVACY.md):
+    // this engine's once-a-day ping and its off switch. IPC only.
+    /// `{}` → `TelemetrySettings`.
+    pub const GET_TELEMETRY_SETTINGS: &str = "GetTelemetrySettings";
+    /// `TelemetrySettingsUpdate` → `TelemetrySettings`.
+    pub const SET_TELEMETRY_SETTINGS: &str = "SetTelemetrySettings";
+
+    // Shared build slots and sccache (`zeron_proto::build_slots`): the
+    // jobserver this engine shares across the agents and terminals it
+    // starts. IPC only: it's this device's setting.
+    /// `{}` → `BuildSlotsSettings`.
+    pub const GET_BUILD_SLOTS_SETTINGS: &str = "GetBuildSlotsSettings";
+    /// `BuildSlotsSettingsUpdate` → `BuildSlotsSettings`.
+    pub const SET_BUILD_SLOTS_SETTINGS: &str = "SetBuildSlotsSettings";
 
     // Git write actions (ControlRpc, relay-forwardable — they run on the
     // device that owns the checkout). Params carry the checkout `cwd`.
@@ -716,6 +897,50 @@ mod tests {
         assert_eq!(items.recv().await, Some(serde_json::json!(0)));
         assert_eq!(items.recv().await, Some(serde_json::json!(1)));
         assert_eq!(items.recv().await, None);
+    }
+
+    /// A reply past tungstenite's default 16 MiB frame cap (a long chat's
+    /// transcript watch) must arrive, not drop the connection.
+    #[tokio::test]
+    async fn websocket_carries_messages_past_the_default_frame_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
+        // Multi-byte chars so fragment boundaries land mid-codepoint.
+        let big = "é".repeat(9_500_000);
+
+        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let echoed = client.call("Echo", serde_json::json!(big)).await.unwrap();
+        assert_eq!(echoed.as_str().map(str::len), Some(big.len()));
+
+        // A peer still on tungstenite's default limits (an older app build)
+        // reassembles the fragmented reply too.
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut legacy, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let request = serde_json::to_string(&ClientFrame {
+            id: 1,
+            method: Some("Echo".into()),
+            params: serde_json::json!(big),
+            cancel: false,
+        })
+        .unwrap();
+        // It sends one unfragmented frame past 16 MiB: the raised cap takes it.
+        assert!(request.len() > 16 << 20);
+        legacy.send(Message::Text(request)).await.unwrap();
+        let reply = loop {
+            match legacy.next().await.unwrap().unwrap() {
+                Message::Text(text) => break text,
+                _ => continue,
+            }
+        };
+        let frame: ServerFrame = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            frame.ok.and_then(|v| v.as_str().map(str::len)),
+            Some(big.len())
+        );
     }
 
     #[tokio::test]

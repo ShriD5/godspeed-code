@@ -94,7 +94,9 @@ impl RuntimeConfig {
     }
 
     fn can_route(&self, harness_id: HarnessId, request: &RunRequest) -> bool {
-        self.harness_id == harness_id && self.harness.same_runtime(&self.request, request)
+        self.harness_id == harness_id
+            && self.request.instance == request.instance
+            && self.harness.same_runtime(&self.request, request)
     }
 
     /// How `request` reaches this runtime: `Some(false)` as is, `Some(true)`
@@ -104,6 +106,7 @@ impl RuntimeConfig {
         if self.can_route(harness_id, request) {
             Some(false)
         } else if self.harness_id == harness_id
+            && self.request.instance == request.instance
             && self.harness.reconfigures_in_place(&self.request, request)
         {
             Some(true)
@@ -111,6 +114,157 @@ impl RuntimeConfig {
             None
         }
     }
+}
+
+/// Whether two spellings name one directory: a trailing slash, or a
+/// symlink or `..` that resolves to the same place. Clients spell a chat's
+/// folder differently, and a spelling is never a reason to replace a runtime.
+fn same_dir(a: &str, b: &str) -> bool {
+    fn trim(path: &str) -> &str {
+        match path.trim_end_matches(['/', '\\']) {
+            "" if path.starts_with('/') => "/",
+            trimmed => trimmed,
+        }
+    }
+    if a == b || trim(a) == trim(b) {
+        return true;
+    }
+    if a.trim().is_empty() || b.trim().is_empty() {
+        return false;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Line `next` up with the configuration the chat's runtime runs (`live`)
+/// where it only spells it differently or leaves it out:
+/// - a folder (cwd or extra root) naming the same directory takes the
+///   runtime's spelling;
+/// - extra writable roots no sender can pick (an always-on agent's memory
+///   folder) are inherited by a send that names none.
+fn align_with_live(next: &mut RunRequest, live: &RunRequest) {
+    if next.cwd != live.cwd && same_dir(&next.cwd, &live.cwd) {
+        next.cwd = live.cwd.clone();
+    }
+    let live_roots = live.writable_roots();
+    let roots = next.writable_roots();
+    let respelled = roots.len() == live_roots.len()
+        && roots
+            .iter()
+            .all(|r| live_roots.iter().any(|l| same_dir(r, l)))
+        && live_roots
+            .iter()
+            .all(|l| roots.iter().any(|r| same_dir(r, l)));
+    if live_roots.is_empty() || roots == live_roots || !(roots.is_empty() || respelled) {
+        return;
+    }
+    let mode = next.access_mode();
+    next.access
+        .get_or_insert_with(|| zeron_proto::RunAccess::new(mode))
+        .writable_roots = live_roots.to_vec();
+}
+
+/// What a new run configuration changes about a live runtime's, for the
+/// log: the fields every driver's launch reads. Environment values are
+/// redacted (only the variable names show) and MCP servers show by name.
+fn config_changes(
+    live_harness: HarnessId,
+    live: &RunRequest,
+    next_harness: HarnessId,
+    next: &RunRequest,
+) -> Vec<String> {
+    let mut changes = Vec::new();
+    if live_harness != next_harness {
+        changes.push(format!("harness {live_harness:?} -> {next_harness:?}"));
+    }
+    if live.instance != next.instance {
+        changes.push(format!(
+            "instance {:?} -> {:?}",
+            live.instance, next.instance
+        ));
+    }
+    if live.cwd != next.cwd {
+        changes.push(format!("cwd {:?} -> {:?}", live.cwd, next.cwd));
+    }
+    if live.access_mode() != next.access_mode() {
+        changes.push(format!(
+            "access mode {:?} -> {:?}",
+            live.access_mode(),
+            next.access_mode()
+        ));
+    }
+    if live.writable_roots() != next.writable_roots() {
+        changes.push(format!(
+            "writable roots {:?} -> {:?}",
+            live.writable_roots(),
+            next.writable_roots()
+        ));
+    }
+    if live.model != next.model {
+        changes.push(format!("model {:?} -> {:?}", live.model, next.model));
+    }
+    if live.reasoning != next.reasoning {
+        changes.push(format!(
+            "reasoning {:?} -> {:?}",
+            live.reasoning, next.reasoning
+        ));
+    }
+    let mut keys: Vec<&String> = live
+        .model_options
+        .keys()
+        .chain(next.model_options.keys())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        let (a, b) = (live.model_options.get(key), next.model_options.get(key));
+        let one = |v: Option<&serde_json::Value>| {
+            v.map(|v| serde_json::Map::from_iter([(key.clone(), v.clone())]))
+                .unwrap_or_default()
+        };
+        if !zeron_harness::same_model_options(&one(a), &one(b)) {
+            changes.push(format!("model option {key} {a:?} -> {b:?}"));
+        }
+    }
+    let mut env: Vec<&String> = live.env.keys().chain(next.env.keys()).collect();
+    env.sort();
+    env.dedup();
+    for key in env {
+        if live.env.get(key) != next.env.get(key) {
+            changes.push(format!("env {key} changed (value redacted)"));
+        }
+    }
+    let mcp = |r: &RunRequest| r.mcp.as_ref().map(|m| m.name.clone());
+    if live.mcp != next.mcp {
+        changes.push(format!("mcp server {:?} -> {:?}", mcp(live), mcp(next)));
+    }
+    changes
+}
+
+/// The user-facing name of what a deferred configuration changes.
+fn deferred_change_label(live: &RunRequest, next: &RunRequest) -> &'static str {
+    if live.access_mode() != next.access_mode() {
+        "access mode"
+    } else if live.cwd != next.cwd {
+        "folder"
+    } else if live.writable_roots() != next.writable_roots() {
+        "writable folders"
+    } else {
+        "settings"
+    }
+}
+
+/// Whether a request only a new process can apply is delivered to this
+/// runtime instead, under its own configuration: replacing it would kill the
+/// background work (subagents, background shells) it reports. Only the same
+/// harness, and only a runtime still taking prompts.
+fn keeps_runtime(handle: &RunHandle, harness_id: HarnessId) -> bool {
+    handle.runtime_config.harness_id == harness_id
+        && handle.steerable
+        && !handle.retiring.load(std::sync::atomic::Ordering::Acquire)
+        && handle.turn.background_live()
 }
 
 /// A run's live voice calls. They hold its idle reaper off, and each hang-up
@@ -154,6 +308,16 @@ struct RunHandle {
     /// stopping a turn when the driver [`Harness::stops_turn_in_place`].
     turn: TurnControl,
     stops_turn_in_place: bool,
+    /// An explicit steer arriving while a tool call is open stops the turn
+    /// in place first ([`Harness::steer_stops_tool`]).
+    steer_stops_tool: bool,
+    /// Tool calls of the turn in flight that have not returned yet (a
+    /// command running, a wait), kept by the run task.
+    open_tools: Arc<std::sync::atomic::AtomicUsize>,
+    /// A steer is stopping this turn ([`SessionsEngine::steer_now`]): the
+    /// steers the stop cancels go to `redeliver` instead of being dropped.
+    redeliver_on_stop: Arc<std::sync::atomic::AtomicBool>,
+    redeliver: Arc<Mutex<Vec<RoutedSteer>>>,
     /// The harness stream is open. Before that there is no runtime to keep:
     /// a stop tears the pending start down instead.
     started: Arc<std::sync::atomic::AtomicBool>,
@@ -177,6 +341,14 @@ struct RunHandle {
     /// is unambiguously before the stop (cancelled with it) or after it
     /// (re-dispatched to a fresh runtime — never lost).
     retiring: Arc<std::sync::atomic::AtomicBool>,
+    /// A run configuration sent while this runtime held background work,
+    /// which only a new process could apply. The runtime was kept and took
+    /// the message under its own configuration; the next send after the
+    /// work ends replaces it (see [`keeps_runtime`]).
+    deferred_config: Option<RunRequest>,
+    /// The run is compacting its idle context ([`crate::idle_compaction`]):
+    /// sends wait in the queue until it is done. Set under the ledger lock.
+    idle_compacting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One accepted-but-unconfirmed steer: enough to re-dispatch it verbatim.
@@ -195,6 +367,9 @@ struct RoutedSteer {
     /// re-dispatches exactly this, not whatever the chat's latest request
     /// became. `None` when the chat had no recorded request.
     request: Option<Box<RunRequest>>,
+    /// The engine's own idle `/compact`, not a user message: never
+    /// re-dispatched when its run dies.
+    idle_compaction: bool,
 }
 
 struct Inner {
@@ -208,6 +383,9 @@ struct Inner {
     /// Loopback IPC port this engine serves, once known (0 = not serving):
     /// what the injected `godspeed mcp` server dials back into.
     ipc_port: std::sync::atomic::AtomicU16,
+    /// The desktop window serving `preview_*` actions, shared with every RPC
+    /// service. A run started with no window attached gets no preview tools.
+    preview_driver: crate::preview_driver::PreviewDriverHub,
     journal: Arc<RunJournal>,
     registry: Arc<HarnessRegistry>,
     /// Set-once (first wins), cleared on runtime retirement: sessions and
@@ -238,10 +416,46 @@ struct Inner {
     /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
     /// for the Changes pane's "Latest turn" scope. Absent in bare tests.
     turn_listener: OnceLock<TurnListener>,
+    /// Fired when a turn ends on a usage limit — usage-limit recovery marks
+    /// the chat Limited. Absent in bare tests.
+    limit_listener: OnceLock<LimitListener>,
+    /// Asked for the "Latest turn" file stats when a turn ends, for its
+    /// receipt ([`zeron_doc::TurnStats::files`]). Absent in bare tests.
+    turn_files: OnceLock<TurnFilesListener>,
+    /// Told the chat whose turn just got its [`zeron_doc::TurnStats`] —
+    /// the usage history indexes it. Absent in bare tests.
+    turn_stats_listener: OnceLock<TurnStatsListener>,
+    /// Told the chat whose pending approval or question was just answered —
+    /// the anonymous telemetry counts them. Absent in bare tests.
+    input_listener: OnceLock<InputListener>,
+    /// The device's idle-compaction setting, read on each decision. Absent in
+    /// bare tests, where it reads on.
+    idle_compaction_setting: OnceLock<IdleCompactionSetting>,
 }
+
+/// Reads whether idle compaction is on for this device.
+pub type IdleCompactionSetting = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Turn-start hook: called with `(chat_id, cwd)`.
 pub type TurnListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Usage-limit hook: called with the chat and what the provider said.
+pub type LimitListener = Arc<dyn Fn(&str, crate::limit_recovery::LimitSignal) + Send + Sync>;
+
+/// Turn-end hook: called with the chat whose turn just ended; returns the
+/// capture of that turn's changed files, or `None` when no turn base exists
+/// (not a checkout, or no turn recorded since boot).
+pub type TurnFilesListener = Arc<
+    dyn Fn(&str) -> Option<futures::future::BoxFuture<'static, Option<Vec<zeron_doc::ToolDiffStat>>>>
+        + Send
+        + Sync,
+>;
+
+/// Turn-stats hook: called with the chat whose turn was just stamped.
+pub type TurnStatsListener = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Input hook: called with the chat whose pending request was answered.
+pub type InputListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -266,6 +480,7 @@ impl SessionsEngine {
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 cancelled_sends: Mutex::new(HashMap::new()),
                 ipc_port: std::sync::atomic::AtomicU16::new(0),
+                preview_driver: Default::default(),
                 journal,
                 registry,
                 doc_host: Mutex::new(None),
@@ -279,6 +494,11 @@ impl SessionsEngine {
                 generated_images: OnceLock::new(),
                 scratch_root: OnceLock::new(),
                 turn_listener: OnceLock::new(),
+                limit_listener: OnceLock::new(),
+                turn_files: OnceLock::new(),
+                turn_stats_listener: OnceLock::new(),
+                input_listener: OnceLock::new(),
+                idle_compaction_setting: OnceLock::new(),
             }),
         }
     }
@@ -294,6 +514,11 @@ impl SessionsEngine {
         self.inner
             .ipc_port
             .store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The window attachment point for the `preview_*` tools, one per engine.
+    pub(crate) fn preview_driver(&self) -> crate::preview_driver::PreviewDriverHub {
+        self.inner.preview_driver.clone()
     }
 
     /// The loopback IPC port recorded by [`Self::set_ipc_port`], if any.
@@ -345,9 +570,50 @@ impl SessionsEngine {
         let _ = self.inner.titles.set(titles);
     }
 
+    /// Retitle `chat_id` from its conversation (see
+    /// [`crate::titles::TitleGenerator::regenerate`]).
+    pub fn regenerate_title(&self, chat_id: &str) -> Result<(), EngineError> {
+        let (Some(titles), Some(docs)) = (self.inner.titles.get(), self.inner.doc_host()) else {
+            return Err(EngineError::Other(
+                "title generation is not available".into(),
+            ));
+        };
+        if !titles.regenerate(chat_id, docs) {
+            return Err(EngineError::Other(
+                "a title is already being generated".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Wire the turn-start listener (called once at engine assembly).
     pub fn set_turn_listener(&self, listener: TurnListener) {
         let _ = self.inner.turn_listener.set(listener);
+    }
+
+    /// Wire the usage-limit listener (called once at engine assembly).
+    pub fn set_limit_listener(&self, listener: LimitListener) {
+        let _ = self.inner.limit_listener.set(listener);
+    }
+
+    /// Wire the turn-end file-stats capture (called once at engine assembly).
+    pub fn set_turn_files_listener(&self, listener: TurnFilesListener) {
+        let _ = self.inner.turn_files.set(listener);
+    }
+
+    /// Wire the turn-stats listener (called once at engine assembly).
+    pub fn set_turn_stats_listener(&self, listener: TurnStatsListener) {
+        let _ = self.inner.turn_stats_listener.set(listener);
+    }
+
+    /// Wire the device's idle-compaction setting (engine assembly).
+    pub fn set_idle_compaction_setting(&self, setting: IdleCompactionSetting) {
+        let _ = self.inner.idle_compaction_setting.set(setting);
+    }
+
+    /// Wire the answered-input listener (called once at engine assembly).
+    pub fn set_input_listener(&self, listener: InputListener) {
+        let _ = self.inner.input_listener.set(listener);
     }
 
     fn note_turn_start(&self, chat_id: &str, cwd: &str) {
@@ -425,17 +691,49 @@ impl SessionsEngine {
         chat_id: &str,
         request: Option<(HarnessId, &RunRequest)>,
     ) -> bool {
+        // An idle compaction holds every send until it is done, however the
+        // agent steers: the next turn should start from the summary.
+        if lock(&self.inner.runs)
+            .get(chat_id)
+            .is_some_and(|h| h.idle_compacting.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return true;
+        }
         if !self.turn_in_flight(chat_id) {
             return false;
         }
+        // Compared the way dispatch will compare it.
+        let request = request.map(|(id, r)| {
+            let mut r = r.clone();
+            if let Some(live) = self.live_config_for(chat_id, id) {
+                align_with_live(&mut r, &live);
+            }
+            (id, r)
+        });
         let live = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.runtime_config.harness_id,
                 h.steerable
-                    && request.is_none_or(|(id, r)| h.runtime_config.route(id, r).is_some()),
+                    && request.as_ref().is_none_or(|(id, r)| {
+                        h.runtime_config.route(*id, r).is_some() || keeps_runtime(h, *id)
+                    }),
             )
         });
         live.is_some_and(|(harness, routable)| routable && !self.steers_mid_turn(harness))
+    }
+
+    /// The configuration a send for `chat_id` on `harness_id` lines up
+    /// with: the live runtime's, else the chat's last run on that harness.
+    fn live_config_for(&self, chat_id: &str, harness_id: HarnessId) -> Option<RunRequest> {
+        let live = lock(&self.inner.runs).get(chat_id).map(|h| {
+            (h.runtime_config.harness_id == harness_id).then(|| h.runtime_config.request.clone())
+        });
+        match live {
+            Some(live) => live,
+            None => self
+                .last_request(chat_id)
+                .filter(|r| r.harness.is_none_or(|h| h == harness_id)),
+        }
     }
 
     /// Whether an accepted agent update gates the chat's live run, so a new
@@ -603,18 +901,51 @@ impl SessionsEngine {
         // cross-harness delivery before recording or routing the user turn.
         zeron_proto::invocation::validate_harness_invocations(&request.prompt, harness_id)
             .map_err(EngineError::Other)?;
+        if take_fresh_session(&mut request) && !idle {
+            self.start_fresh_session(chat_id, &request.cwd, message_id.as_deref())
+                .await?;
+        }
+        // Another device's send names the same folder in its own spelling,
+        // and leaves out roots it can't pick: run it as the chat runs.
+        if let Some(live) = self.live_config_for(chat_id, harness_id) {
+            align_with_live(&mut request, &live);
+        }
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
+            let route = h.runtime_config.route(harness_id, &request);
+            // Only a new process could apply this request, but this one holds
+            // background work: it takes the message under its own
+            // configuration instead (`Some(false)`), and the change waits.
+            let kept = (!idle && route.is_none() && keeps_runtime(h, harness_id))
+                .then(|| h.turn.background_tasks());
             (
                 h.run_id.clone(),
                 h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire),
-                h.runtime_config.route(harness_id, &request),
+                if kept.is_some() { Some(false) } else { route },
                 h.steer_tx.clone(),
                 h.routed_steers.clone(),
                 h.fork_history_sent.clone(),
                 h.retiring.clone(),
+                kept,
+                (
+                    h.runtime_config.harness_id,
+                    h.runtime_config.request.clone(),
+                ),
+                h.deferred_config.clone(),
             )
         });
-        if let Some((run_id, steerable, route, steer_tx, ledger, history_sent, retiring)) = routed {
+        if let Some((
+            run_id,
+            steerable,
+            route,
+            steer_tx,
+            ledger,
+            history_sent,
+            retiring,
+            kept,
+            (live_harness, live_request),
+            deferred,
+        )) = routed
+        {
             if idle {
                 // No prompt rides an idle start, so nothing could carry an
                 // in-place reconfiguration: only the runtime as is will do.
@@ -665,6 +996,7 @@ impl SessionsEngine {
                                 fork_history: bootstrap.is_some(),
                                 after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
                                 request: Some(Box::new(request.clone())),
+                                idle_compaction: false,
                             });
                             permit.send(message);
                         })
@@ -688,8 +1020,57 @@ impl SessionsEngine {
                     }
                     lock(&self.inner.last_requests).insert(chat_id.to_string(), request.clone());
                 }
+                // A kept runtime records the change it still owes; any other
+                // accepted send runs as the user last asked, owing nothing.
+                if let Some(h) = lock(&self.inner.runs)
+                    .get_mut(chat_id)
+                    .filter(|h| h.run_id == run_id)
+                {
+                    h.deferred_config = kept.map(|_| request.clone());
+                }
                 let handle = self.doc_handle(chat_id)?;
                 handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+                if let Some(tasks) = kept {
+                    let changes = config_changes(live_harness, &live_request, harness_id, &request);
+                    tracing::info!(
+                        chat = %chat_id,
+                        background_tasks = tasks,
+                        changes = %changes.join("; "),
+                        "kept the live harness for its background work; the changed run configuration applies after it"
+                    );
+                    // One notice per distinct pending change, not per message.
+                    let repeated = deferred.as_ref().is_some_and(|previous| {
+                        config_changes(harness_id, previous, harness_id, &request).is_empty()
+                    });
+                    if !repeated {
+                        let what = deferred_change_label(&live_request, &request);
+                        let text = format!(
+                            "Kept the running session ({tasks} background task{}) — the new {what} applies after {}.",
+                            if tasks == 1 { "" } else { "s" },
+                            if tasks == 1 {
+                                "it finishes"
+                            } else {
+                                "they finish"
+                            },
+                        );
+                        if let Err(err) = handle.doc().push_message(&SessionMessageEntry {
+                            id: format!("{user_id}:runtime-kept"),
+                            role: MessageRole::System,
+                            parts: vec![MessagePart::Text {
+                                id: "t0".into(),
+                                text,
+                            }],
+                            created_at: now_ms(),
+                            device_id: self.inner.device_id.clone(),
+                            status: Some(MessageStatus::Complete),
+                            continuation_of: None,
+                            duration_ms: None,
+                            turn_stats: None,
+                        }) {
+                            tracing::warn!(chat = %chat_id, error = %err, "kept-runtime notice write failed");
+                        }
+                    }
+                }
                 self.note_turn_start(chat_id, &request.cwd);
                 if self.is_live(chat_id, &run_id) {
                     if bootstrap.is_some() {
@@ -722,8 +1103,11 @@ impl SessionsEngine {
                 message_id = Some(user_id);
             }
             if !same_runtime {
+                let changes = config_changes(live_harness, &live_request, harness_id, &request);
                 tracing::info!(
                     chat = %chat_id,
+                    changes = %changes.join("; "),
+                    deferred = deferred.is_some(),
                     "restarting live harness to apply changed run configuration"
                 );
             }
@@ -743,7 +1127,10 @@ impl SessionsEngine {
             tracing::info!(chat = %chat_id, "message cancelled by a later Stop: not dispatched");
             return Ok(String::new());
         }
-        let harness = self.inner.registry.resolve(harness_id)?;
+        let harness = self
+            .inner
+            .registry
+            .resolve_instance(harness_id, request.instance.as_deref())?;
         let handle = self.doc_handle(chat_id)?;
         let user_id = message_id.unwrap_or_else(new_id);
         if !idle {
@@ -825,6 +1212,12 @@ impl SessionsEngine {
                 steer_tx,
                 interrupt_token,
                 stops_turn_in_place: harness.supports_steering() && harness.stops_turn_in_place(),
+                steer_stops_tool: harness.supports_steering()
+                    && harness.stops_turn_in_place()
+                    && harness.steer_stops_tool(),
+                open_tools: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                redeliver_on_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                redeliver: Arc::new(Mutex::new(Vec::new())),
                 turn: turn.clone(),
                 started: started.clone(),
                 cancel: cancel_tx,
@@ -833,6 +1226,8 @@ impl SessionsEngine {
                 routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 fork_history_sent: fork_history_sent.clone(),
                 retiring: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                deferred_config: None,
+                idle_compacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
         self.set_status(
@@ -856,7 +1251,13 @@ impl SessionsEngine {
         // the Done-time call below stays as the retry for a failed
         // generation).
         if !idle && let Some(titles) = self.inner.titles.get() {
-            titles.maybe_generate(chat_id, harness_id, &request.prompt, &request.cwd);
+            titles.maybe_generate(
+                chat_id,
+                harness_id,
+                &request.prompt,
+                &request.cwd,
+                self.inner.doc_host(),
+            );
         }
 
         tokio::spawn(drive_run(
@@ -930,6 +1331,21 @@ impl SessionsEngine {
         message_id: Option<String>,
         issued_at: i64,
     ) -> Result<SteerOutcome, EngineError> {
+        self.steer_with(chat_id, prompt, Vec::new(), message_id, issued_at)
+            .await
+    }
+
+    /// [`Self::steer_at`] carrying files: `attachments` (this device's
+    /// paths) ride the mailbox with the prompt, so a driver that inlines
+    /// images delivers them as images, as a run's do.
+    pub(crate) async fn steer_with(
+        &self,
+        chat_id: &str,
+        prompt: &str,
+        attachments: Vec<String>,
+        message_id: Option<String>,
+        issued_at: i64,
+    ) -> Result<SteerOutcome, EngineError> {
         let target = lock(&self.inner.runs)
             .get(chat_id)
             .filter(|h| h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire))
@@ -955,7 +1371,7 @@ impl SessionsEngine {
         // message so a re-dispatch keeps it.
         let sent_with = self.last_request(chat_id).map(|mut request| {
             request.prompt = prompt.to_string();
-            request.attachments = Vec::new();
+            request.attachments = attachments.clone();
             Box::new(request)
         });
         let message = SteerMessage {
@@ -965,7 +1381,7 @@ impl SessionsEngine {
                 zeron_proto::invocation::harness_prompt(delivered, harness_id)
             },
             message_id: Some(user_id.clone()),
-            attachments: Vec::new(),
+            attachments,
             config: None,
         };
         // Saturation is backpressure, not a dead runtime. Waiting for room
@@ -985,6 +1401,7 @@ impl SessionsEngine {
                 fork_history: bootstrap.is_some(),
                 after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
                 request: sent_with,
+                idle_compaction: false,
             });
             permit.send(message);
         });
@@ -1021,6 +1438,114 @@ impl SessionsEngine {
         }
         self.inner.note_message(chat_id, prompt);
         Ok(SteerOutcome::Accepted)
+    }
+
+    /// Whether a steer for the chat would stop its turn first: a tool call
+    /// is open (a command running, a wait) in a live turn whose runtime
+    /// stops turns in place and opted in ([`Harness::steer_stops_tool`]).
+    /// Never while the agent waits on a question: answering it is the way
+    /// on.
+    pub fn steer_stops_tool(&self, chat_id: &str) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if !self.turn_in_flight(chat_id) {
+            return false;
+        }
+        lock(&self.inner.runs).get(chat_id).is_some_and(|h| {
+            h.steer_stops_tool
+                && h.steerable
+                && h.started.load(Acquire)
+                && !h.retiring.load(Acquire)
+                && h.open_tools.load(Acquire) > 0
+                && lock(&h.pending_inputs).is_empty()
+        })
+    }
+
+    /// An explicit steer, read by the agent at once. While a tool call is
+    /// open ([`Self::steer_stops_tool`]) the turn is stopped in place first:
+    /// the foreground call ends, the runtime and its background work (shells,
+    /// terminals, agents) stay, and the prompt starts the next turn in that
+    /// same runtime. Steers sent earlier that the stop cancelled go first,
+    /// under their own ids. Otherwise, or when the stop doesn't settle, it
+    /// is an ordinary steer ([`Self::steer_at`]), read at the next step
+    /// boundary. Nothing here tears a runtime down.
+    pub(crate) async fn steer_now(
+        &self,
+        chat_id: &str,
+        prompt: &str,
+        attachments: Vec<String>,
+        message_id: Option<String>,
+        issued_at: i64,
+    ) -> Result<SteerOutcome, EngineError> {
+        if self.steer_stops_tool(chat_id) && self.stop_turn_keeping_runtime(chat_id).await {
+            let earlier = lock(&self.inner.runs)
+                .get(chat_id)
+                .map(|h| std::mem::take(&mut *lock(&h.redeliver)))
+                .unwrap_or_default();
+            for steer in earlier {
+                let attachments = steer
+                    .request
+                    .as_ref()
+                    .map(|r| r.attachments.clone())
+                    .unwrap_or_default();
+                let outcome = self
+                    .steer_with(
+                        chat_id,
+                        &steer.prompt,
+                        attachments,
+                        Some(steer.message_id),
+                        now_ms(),
+                    )
+                    .await?;
+                if outcome != SteerOutcome::Accepted {
+                    tracing::warn!(chat = %chat_id, ?outcome, "an earlier steer didn't go again after the stop");
+                }
+            }
+        }
+        self.steer_with(chat_id, prompt, attachments, message_id, issued_at)
+            .await
+    }
+
+    /// End the in-flight turn in place for a steer, keeping the runtime and
+    /// its background work. Unlike [`Self::stop_turn`] it never falls back
+    /// to tearing the runtime down: false when the run can't stop in place
+    /// or the stop doesn't settle, and the steer then waits its turn.
+    async fn stop_turn_keeping_runtime(&self, chat_id: &str) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
+        let target = lock(&self.inner.runs)
+            .get(chat_id)
+            .filter(|h| {
+                h.stops_turn_in_place && h.started.load(Acquire) && !h.retiring.load(Acquire)
+            })
+            .map(|h| {
+                (
+                    h.run_id.clone(),
+                    h.turn.clone(),
+                    h.redeliver_on_stop.clone(),
+                )
+            });
+        let Some((run_id, turn, redeliver_on_stop)) = target else {
+            return false;
+        };
+        if !self.turn_in_flight(chat_id) {
+            return false;
+        }
+        redeliver_on_stop.store(true, Release);
+        turn.stop_turn();
+        let deadline = tokio::time::Instant::now() + STOP_SETTLE;
+        while tokio::time::Instant::now() < deadline {
+            if !self.is_live(chat_id, &run_id) {
+                return false;
+            }
+            if !self.turn_in_flight(chat_id) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Not settled: a late stop clears its steers as any stop does.
+        redeliver_on_stop.swap(false, AcqRel);
+        tracing::warn!(chat = %chat_id, "a steer's turn stop did not settle; it waits for the turn");
+        false
     }
 
     /// A Stop acting now cancels these messages, sent before it but still
@@ -1132,18 +1657,96 @@ impl SessionsEngine {
         Ok(true)
     }
 
-    /// Fold an engine-made event (a `show_visual` page) into the chat's live
-    /// run, after whatever the harness streamed so far. Returns `false` when
-    /// the chat has no run on this device.
+    /// `/clear`: end the chat's provider session so the send that asked for
+    /// it starts a new one. The live runtime goes (its process holds the old
+    /// conversation), the stored session is tombstoned, and a marker entry
+    /// bounds what any history replay may carry into the new session. The
+    /// doc host may already have written the send's own message: the marker
+    /// goes before it.
+    async fn start_fresh_session(
+        &self,
+        chat_id: &str,
+        cwd: &str,
+        message_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.terminate(chat_id).await?;
+        lock(&self.inner.harness_sessions).insert(
+            chat_id.to_string(),
+            HarnessSessionRef {
+                session_id: String::new(),
+                cwd: cwd.to_string(),
+            },
+        );
+        if let Some(ws) = self.inner.workspace() {
+            ws.set_chat_harness_session(chat_id, "", cwd);
+        }
+        let handle = self.doc_handle(chat_id)?;
+        let doc = handle.doc();
+        doc.clear_carried_context()?;
+        doc.clear_context_usage()?;
+        let id = format!("{}{}", zeron_doc::FRESH_SESSION_ENTRY_PREFIX, new_id());
+        let marker = SessionMessageEntry {
+            id,
+            role: MessageRole::System,
+            parts: vec![MessagePart::Text {
+                id: "t0".into(),
+                text: "New session".into(),
+            }],
+            created_at: now_ms(),
+            device_id: self.inner.device_id.clone(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+            turn_stats: None,
+        };
+        match message_id {
+            Some(before) => doc.push_message_before(&marker, before)?,
+            None => doc.push_message(&marker)?,
+        }
+        tracing::info!(chat = %chat_id, "starting a fresh provider session");
+        Ok(())
+    }
+
     /// Whether the chat has a run on this device (one `inject_event` can reach).
     pub fn has_run(&self, chat_id: &str) -> bool {
         lock(&self.inner.runs).contains_key(chat_id)
     }
 
+    /// Fold an engine-made event (a `show_visual` page, a `show_image` image)
+    /// into the chat's live run, after whatever the harness streamed so far.
+    /// Returns `false` when the chat has no run on this device.
     pub fn inject_event(&self, chat_id: &str, event: AgentEvent) -> bool {
         lock(&self.inner.runs)
             .get(chat_id)
             .is_some_and(|h| h.engine_tx.send(event).is_ok())
+    }
+
+    /// Ask the user on the chat's live turn, as a harness would through its
+    /// input bridge (an engine-made approval card: the preview tools'
+    /// network approval). `None` when the chat has no run on this device.
+    /// Like the bridge, a run that ends first answers with nothing.
+    pub fn ask_input(
+        &self,
+        chat_id: &str,
+        questions: Vec<UserInputQuestion>,
+    ) -> Option<oneshot::Receiver<Vec<UserInputAnswer>>> {
+        let runs = lock(&self.inner.runs);
+        let handle = runs.get(chat_id)?;
+        let (tx, rx) = oneshot::channel();
+        let request_id = new_id();
+        lock(&handle.pending_inputs).insert(request_id.clone(), tx);
+        if handle
+            .engine_tx
+            .send(AgentEvent::InputRequested {
+                request_id: request_id.clone(),
+                questions,
+            })
+            .is_err()
+        {
+            lock(&handle.pending_inputs).remove(&request_id);
+            return None;
+        }
+        Some(rx)
     }
 
     /// Resolve a pending `request_input` question set. Returns `false` when no such
@@ -1167,6 +1770,9 @@ impl SessionsEngine {
         let _ = engine_tx.send(AgentEvent::InputResolved {
             request_id: request_id.to_string(),
         });
+        if let Some(listener) = self.inner.input_listener.get() {
+            listener(chat_id);
+        }
         Ok(true)
     }
 
@@ -1266,6 +1872,7 @@ impl SessionsEngine {
                     .or_else(|| {
                         let (_, cwd) = sessions.inner.journal_harness_session(&chat_id)?;
                         Some(RunRequest {
+                            instance: None,
                             mcp: None,
                             prompt: String::new(),
                             harness: None,
@@ -1279,6 +1886,7 @@ impl SessionsEngine {
                             resume: None,
                             worktree: None,
                             access: None,
+                            env: Default::default(),
                         })
                     });
                 let Some(mut request) = request else {
@@ -1632,24 +2240,24 @@ impl Inner {
     /// mcp` subcommand, dialing the engine's IPC port and stamped with the
     /// originating chat + device so the agent's side chats link back here.
     /// None when the engine serves no port or its executable is unknown.
+    ///
+    /// With no window attached (a headless engine) every `preview_*` tool
+    /// fails, so the server leaves them out (`GODSPEED_PREVIEW=0`) rather than
+    /// spend prompt tokens on them every turn. Decided once per process: the
+    /// tool list stays fixed for the run, which keeps the prompt cache intact.
     fn zeron_mcp(&self, chat_id: &str) -> Option<zeron_proto::McpServer> {
         let port = self.ipc_port.load(std::sync::atomic::Ordering::Relaxed);
         if port == 0 {
             return None;
         }
         let command = std::env::current_exe().ok()?.to_str()?.to_owned();
-        Some(zeron_proto::McpServer {
-            name: "godspeed".into(),
+        Some(zeron_mcp_server(
             command,
-            args: vec!["mcp".into()],
-            env: [
-                ("GODSPEED_IPC_PORT".to_owned(), port.to_string()),
-                ("GODSPEED_CHAT_ID".to_owned(), chat_id.to_owned()),
-                ("GODSPEED_DEVICE_ID".to_owned(), self.device_id.clone()),
-            ]
-            .into_iter()
-            .collect(),
-        })
+            port,
+            chat_id,
+            &self.device_id,
+            self.preview_driver.attached(),
+        ))
     }
 
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
@@ -1793,6 +2401,172 @@ impl Inner {
 // ── run task ────────────────────────────────────────────────────────────────
 
 /// Which provider session a side chat's prompt goes to.
+// ── idle compaction (see `crate::idle_compaction`) ─────────────────────────
+impl Inner {
+    /// Idle compaction applies to this run at all: a Claude chat, with the
+    /// device setting (or its env override) on.
+    fn idle_compaction_on(
+        &self,
+        harness: HarnessId,
+        chat_id: &str,
+        knobs: &crate::idle_compaction::Knobs,
+    ) -> bool {
+        if harness != HarnessId::ClaudeCode || zeron_proto::voice::is_orchestrator_chat(chat_id) {
+            return false;
+        }
+        knobs.forced.unwrap_or_else(|| {
+            self.idle_compaction_setting
+                .get()
+                .is_none_or(|setting| setting())
+        })
+    }
+
+    /// What keeps a parked chat from compacting right now, if anything: it
+    /// must be idle in every sense, and a chat the user put away stays as is.
+    fn idle_compaction_blocker(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        harness: HarnessId,
+    ) -> Option<&'static str> {
+        if self.registry.update_pending(harness) {
+            return Some("an agent update is pending");
+        }
+        {
+            let runs = lock(&self.runs);
+            let Some(handle) = runs.get(chat_id).filter(|h| h.run_id == run_id) else {
+                return Some("the run ended");
+            };
+            if handle.retiring.load(std::sync::atomic::Ordering::Acquire) {
+                return Some("the run is stopping");
+            }
+            if !lock(&handle.routed_steers).is_empty() {
+                return Some("a message is on its way");
+            }
+            if !lock(&handle.pending_inputs).is_empty() {
+                return Some("a question is waiting");
+            }
+            if handle.turn.background_live() {
+                return Some("background work is running");
+            }
+            if handle.voice_active.live() {
+                return Some("a call is live");
+            }
+        }
+        if lock(&self.statuses).get(chat_id).is_some_and(is_active) {
+            return Some("a turn is in flight");
+        }
+        if let Some(handle) = self.doc_host().and_then(|host| host.open(chat_id).ok()) {
+            if handle
+                .doc()
+                .read_queue()
+                .is_ok_and(|queue| !queue.is_empty())
+            {
+                return Some("a message is queued");
+            }
+            if handle.continues_with_sent_message() {
+                return Some("a sent message is on its way");
+            }
+        }
+        let chat = self
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten());
+        if let Some(chat) = chat {
+            if chat.archived {
+                return Some("the chat is archived");
+            }
+            match chat.lifecycle.at(Utc::now()) {
+                zeron_proto::LifecycleState::Active => {}
+                zeron_proto::LifecycleState::Settled => return Some("the chat is settled"),
+                zeron_proto::LifecycleState::Snoozed { .. } => {
+                    return Some("the chat is snoozed");
+                }
+            }
+            if chat.limit.is_some() {
+                return Some("the chat is usage-limited");
+            }
+            if let Some(parent) = chat.parent_chat_id.as_deref()
+                && self.chat_running(parent)
+            {
+                return Some("its parent chat is running");
+            }
+        }
+        None
+    }
+
+    /// A chat has a turn in flight here, or on the device hosting it (a
+    /// recent session row).
+    fn chat_running(&self, chat_id: &str) -> bool {
+        if lock(&self.statuses).get(chat_id).is_some_and(is_active) {
+            return true;
+        }
+        let fresh = Utc::now() - chrono::Duration::minutes(2);
+        self.workspace()
+            .and_then(|ws| ws.read_sessions().ok())
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.chat_id == chat_id && row.updated_at > fresh && is_active(row))
+            })
+    }
+
+    /// Put `/compact` in the run's mailbox as the engine's own message. Under
+    /// the ledger lock, like any send: it starts only with nothing else on
+    /// its way, and everything sent after it waits behind it.
+    fn start_idle_compaction(&self, chat_id: &str, run_id: &str, harness: HarnessId) -> bool {
+        let target = lock(&self.runs)
+            .get(chat_id)
+            .filter(|h| h.run_id == run_id && h.steerable)
+            .map(|h| {
+                (
+                    h.steer_tx.clone(),
+                    h.routed_steers.clone(),
+                    h.idle_compacting.clone(),
+                    h.retiring.clone(),
+                )
+            });
+        let Some((steer_tx, ledger, compacting, retiring)) = target else {
+            return false;
+        };
+        let Ok(permit) = steer_tx.try_reserve() else {
+            return false;
+        };
+        let message_id = format!("idle-compact:{run_id}:{}", new_id());
+        self.registry
+            .while_update_clear(harness, || {
+                let mut pending = lock(&ledger);
+                if !pending.is_empty() || retiring.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                compacting.store(true, std::sync::atomic::Ordering::Release);
+                pending.push_back(RoutedSteer {
+                    prompt: crate::idle_compaction::COMMAND.into(),
+                    message_id: message_id.clone(),
+                    fork_history: false,
+                    after_stop: false,
+                    request: None,
+                    idle_compaction: true,
+                });
+                permit.send(SteerMessage {
+                    prompt: crate::idle_compaction::COMMAND.into(),
+                    message_id: Some(message_id.clone()),
+                    attachments: Vec::new(),
+                    config: None,
+                });
+                true
+            })
+            .unwrap_or(false)
+    }
+
+    /// The idle compaction is over: sends flow again.
+    fn end_idle_compaction(&self, chat_id: &str, run_id: &str) {
+        if let Some(handle) = lock(&self.runs).get(chat_id).filter(|h| h.run_id == run_id) {
+            handle
+                .idle_compacting
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ProviderSession<'a> {
     /// A new provider session: it holds none of the transcript.
@@ -1838,6 +2612,8 @@ impl Inner {
             .into_iter()
             .filter(|entry| Some(entry.id.as_str()) != current)
             .collect();
+        // Nothing from before a `/clear` belongs in the session after it.
+        let start = zeron_doc::fresh_session_start(&entries);
         let end = match provider {
             ProviderSession::Fresh => entries.len(),
             ProviderSession::Continued(session) => {
@@ -1853,7 +2629,7 @@ impl Inner {
                 })?
             }
         };
-        let history: Vec<_> = entries[..end]
+        let history: Vec<_> = entries[start.min(end)..end]
             .iter()
             .map(|entry| {
                 let text = entry
@@ -1972,6 +2748,19 @@ pub(crate) fn subagent_doc_id(chat_id: &str, tool_use_id: &str) -> String {
     format!("{chat_id}--sub--{hex}")
 }
 
+/// Spawn gate: whether tagged traffic for `id` gets a subagent doc, and with
+/// it a unit on the badge. Only a spawn chip of THIS chat does, one this run
+/// folded or one already in the doc: those are the rows the lanes card lists.
+/// Claude also tags the agents a subagent starts with their own call ids,
+/// chips of that subagent's doc; sinks for them badged chats over an empty
+/// card (#999). Traffic for any other id stays in the run journal.
+fn is_chat_spawn(id: &str, folded: &[MessagePart], doc: &SessionDoc) -> bool {
+    folded.iter().any(|p| {
+        matches!(p, MessagePart::Tool { id: part, call, .. }
+            if part == id && call.is_subagent_spawn())
+    }) || doc.has_subagent_spawn(id)
+}
+
 /// Test-only instrumentation: how often `drive_run`'s coalesced commit branch
 /// fires. The sink-dirty regression test proves the branch ticks once per
 /// commit window instead of spinning on a deadline left in the past.
@@ -2073,6 +2862,7 @@ impl SubagentSink {
             status: Some(MessageStatus::Complete),
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         };
         if let Err(err) = self.doc.push_message(&entry) {
             tracing::warn!(doc = %self.doc_id, error = %err, "subagent steer write failed");
@@ -2176,6 +2966,179 @@ fn folded_text(parts: &[MessagePart]) -> String {
         .join("\n")
 }
 
+/// Time a turn spends blocked on the user: from the first open question or
+/// approval until the last one resolves. Overlapping requests count once.
+#[derive(Default)]
+struct TurnWait {
+    open: usize,
+    since: Option<std::time::Instant>,
+    total: std::time::Duration,
+}
+
+impl TurnWait {
+    fn open(&mut self) {
+        if self.open == 0 {
+            self.since = Some(std::time::Instant::now());
+        }
+        self.open += 1;
+    }
+
+    fn close(&mut self) {
+        self.open = self.open.saturating_sub(1);
+        if self.open == 0
+            && let Some(since) = self.since.take()
+        {
+            self.total += since.elapsed();
+        }
+    }
+
+    /// The turn's total wait, closing anything still open (a turn ending
+    /// with a question pending waited until it ended). `None` for no wait.
+    fn finish(&mut self) -> Option<i64> {
+        if let Some(since) = self.since.take() {
+            self.total += since.elapsed();
+        }
+        self.open = 0;
+        let ms = std::mem::take(&mut self.total).as_millis() as i64;
+        (ms > 0).then_some(ms)
+    }
+}
+
+/// Drivers whose [`AgentEvent::Usage`] covers the WHOLE turn: Claude's
+/// result sums every API call, Codex's is the thread-total delta, and ACP's
+/// rides the settled `session/prompt` response. The rest report one model
+/// response at a time (Pi, OpenCode) or an unclear scope (Cursor, Muse);
+/// their receipts say "not reported" rather than undercount.
+fn usage_covers_turn(harness: HarnessId) -> bool {
+    matches!(
+        harness,
+        HarnessId::ClaudeCode
+            | HarnessId::Codex
+            | HarnessId::Devin
+            | HarnessId::Grok
+            | HarnessId::Hermes
+            | HarnessId::Antigravity
+            | HarnessId::Acp(_)
+            | HarnessId::Mock
+    )
+}
+
+/// What the run loop knows about a turn as it ends.
+struct TurnFacts<'a> {
+    harness: HarnessId,
+    session_model: Option<&'a str>,
+    request_model: Option<&'a str>,
+    request_effort: Option<zeron_proto::ReasoningLevel>,
+    usage: Option<zeron_doc::TurnUsage>,
+    wait_ms: Option<i64>,
+}
+
+/// The receipt's model: a concrete id the chat picked (`claude-opus-5-5`)
+/// beats everything; a picker alias (`opus`, `default`) or no pick defers to
+/// what the harness reported running; the run request is the last resort.
+fn receipt_model(
+    picked: Option<&str>,
+    session: Option<&str>,
+    requested: Option<&str>,
+) -> Option<String> {
+    let concrete = |m: &&str| m.contains('-');
+    picked
+        .filter(concrete)
+        .or(session)
+        .or(picked)
+        .or(requested)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+}
+
+/// Kebab-case wire spelling of a serde enum (`claude-code`, `xhigh`).
+fn wire_name<T: serde::Serialize>(value: &T) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+/// Stamp the receipt numbers of the turn that just ended on its last entry,
+/// then let the checkout's "Latest turn" diff follow (it runs git, so it
+/// never holds the run loop). Best effort throughout: a receipt is never
+/// worth failing a turn over.
+fn stamp_turn_stats(
+    inner: &Arc<Inner>,
+    doc: &SessionDoc,
+    chat_id: &str,
+    entry_id: &str,
+    facts: TurnFacts<'_>,
+) {
+    let config = inner
+        .workspace()
+        .and_then(|ws| ws.chat(chat_id).ok().flatten())
+        .and_then(|chat| chat.config);
+    let picked = config.as_ref().and_then(|c| c.model.as_deref());
+    let effort = config
+        .as_ref()
+        .and_then(|c| c.reasoning)
+        .or(facts.request_effort);
+    let session_id = lock(&inner.harness_sessions)
+        .get(chat_id)
+        .map(|known| known.session_id.clone())
+        .filter(|id| !id.is_empty());
+    let instance = config
+        .as_ref()
+        .filter(|c| c.harness == facts.harness)
+        .and_then(|c| c.instance.as_deref())
+        .map(|id| {
+            inner
+                .registry
+                .provider_instances()
+                .get(facts.harness, id)
+                .map(|instance| instance.name)
+                .unwrap_or_else(|| id.to_string())
+        });
+    let stats = zeron_doc::TurnStats {
+        instance,
+        harness: wire_name(&facts.harness),
+        model: receipt_model(picked, facts.session_model, facts.request_model),
+        effort: effort.as_ref().and_then(wire_name),
+        usage: facts.usage,
+        wait_ms: facts.wait_ms,
+        files: None,
+        session_id,
+    };
+    match doc.set_turn_stats(entry_id, &stats) {
+        Ok(_) => {
+            if let Some(listener) = inner.turn_stats_listener.get() {
+                listener(chat_id);
+            }
+        }
+        Err(err) => tracing::warn!(chat = %chat_id, error = %err, "turn stats stamp failed"),
+    }
+    let Some(capture) = inner.turn_files.get().and_then(|listener| listener(chat_id)) else {
+        return;
+    };
+    let inner = inner.clone();
+    let chat_id = chat_id.to_owned();
+    let entry_id = entry_id.to_owned();
+    tokio::spawn(async move {
+        let Some(files) = capture.await else {
+            return;
+        };
+        let Some(host) = inner.doc_host() else {
+            return;
+        };
+        match host.open(&chat_id) {
+            Ok(handle) => {
+                if let Err(err) = handle.writer().set_turn_files(&entry_id, files) {
+                    tracing::warn!(chat = %chat_id, error = %err, "turn files stamp failed");
+                }
+            }
+            Err(err) => {
+                tracing::debug!(chat = %chat_id, error = %err, "turn files: doc open failed");
+            }
+        }
+    });
+}
+
 fn sync_segment<'a>(
     doc: &'a SessionDoc,
     writer: &mut Option<SegmentWriter<'a>>,
@@ -2232,6 +3195,15 @@ struct RunResumeState {
     started: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Takes the sender's one-send [`zeron_proto::FRESH_SESSION_OPTION`] off the
+/// request, so it never reaches a harness or the chat's run configuration.
+fn take_fresh_session(request: &mut RunRequest) -> bool {
+    request
+        .model_options
+        .remove(zeron_proto::FRESH_SESSION_OPTION)
+        .is_some_and(|on| on == serde_json::Value::Bool(true))
+}
+
 fn cursor_unstarted_history(
     doc: &SessionDoc,
     current_id: &str,
@@ -2247,6 +3219,7 @@ fn cursor_unstarted_history(
         .iter()
         .take_while(|entry| entry.id != current_id)
         .collect();
+    let preceding = &preceding[zeron_doc::fresh_session_start(&entries).min(preceding.len())..];
     // With an existing session, only bridge the tail whose assistant never
     // produced content. A process can die before writing its SDK-side receipt,
     // even though an older session ID still exists.
@@ -2294,6 +3267,32 @@ fn cursor_unstarted_history(
     ))
 }
 
+/// The `godspeed mcp` server entry for a run of `chat_id` (see [`Inner::zeron_mcp`]).
+fn zeron_mcp_server(
+    command: String,
+    port: u16,
+    chat_id: &str,
+    device_id: &str,
+    preview_window: bool,
+) -> zeron_proto::McpServer {
+    let mut env: std::collections::BTreeMap<String, String> = [
+        ("GODSPEED_IPC_PORT".to_owned(), port.to_string()),
+        ("GODSPEED_CHAT_ID".to_owned(), chat_id.to_owned()),
+        ("GODSPEED_DEVICE_ID".to_owned(), device_id.to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    if !preview_window {
+        env.insert(zeron_proto::MCP_PREVIEW_ENV.to_owned(), "0".to_owned());
+    }
+    zeron_proto::McpServer {
+        name: "godspeed".into(),
+        command,
+        args: vec!["mcp".into()],
+        env,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_run(
     inner: Arc<Inner>,
@@ -2313,6 +3312,10 @@ async fn drive_run(
     let harness_id = harness.id();
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
+    // What the run asked for — the receipt's fallback when the chat config
+    // and the harness say nothing.
+    let request_model = request.model.clone();
+    let request_effort = request.reasoning;
     if request.resume.is_none() {
         let _ = doc.clear_context_usage();
     }
@@ -2325,6 +3328,7 @@ async fn drive_run(
     // re-injects the stored resume id). Option so the retry branch (inside
     // the event loop) can take ownership.
     let mut retry_request = Some(RunRequest {
+        instance: None,
         resume: None,
         ..request.clone()
     });
@@ -2350,6 +3354,36 @@ async fn drive_run(
         resume_state
             .fork_history_sent
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+    // A chat continued on another account (`account_handoff`): while it still
+    // points at its source's provider session, every launch forks that session
+    // instead of appending to it; without a native fork, each fresh provider
+    // session starts from the source's summary.
+    request
+        .model_options
+        .remove(zeron_proto::FORK_SESSION_OPTION);
+    if request.resume.is_some() && request.resume == doc.native_fork_session() {
+        request.model_options.insert(
+            zeron_proto::FORK_SESSION_OPTION.into(),
+            serde_json::Value::Bool(true),
+        );
+    } else if request.resume.is_none()
+        && !resume_state.idle
+        && !carried_history
+        && !native_command(&request.prompt, harness_id)
+        && let Some(brief) = doc.carried_context()
+    {
+        request.prompt = format!("{brief}\n\n{}", request.prompt);
+    }
+    // A conductor chat's first prompt of a fresh provider session leads with
+    // its role and the notes. Slash commands are left bare so they still parse.
+    if request.resume.is_none()
+        && !resume_state.idle
+        && !native_command(&request.prompt, harness_id)
+        && let Some(workspace) = inner.workspace()
+        && let Some(prefix) = crate::conductor::conductor_prompt_prefix(&workspace, &chat_id)
+    {
+        request.prompt = format!("{prefix}{}", request.prompt);
     }
     // Startup can stop before the SDK saves user text, with no new session
     // ID or receipt. Bridge that unacknowledged tail from our transcript;
@@ -2465,6 +3499,19 @@ async fn drive_run(
     // folding the echo would mint an orphan chip mid-text in the NEXT
     // segment — the mid-word transcript splits.
     let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The turn's tool calls still running, published for a steer to read
+    // ([`SessionsEngine::steer_now`]).
+    let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // (A call that returned stays closed: drivers refresh a call in place.)
+    let mut closed_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let open_count = lock(&inner.runs)
+        .get(&chat_id)
+        .filter(|h| h.run_id == run_id)
+        .map(|h| h.open_tools.clone())
+        .unwrap_or_default();
+    let publish_open = |open: &std::collections::HashSet<String>| {
+        open_count.store(open.len(), std::sync::atomic::Ordering::Release);
+    };
     let mut seen_images = std::collections::HashSet::new();
     for entry in doc_ref.read_entries().unwrap_or_default() {
         for part in entry.parts {
@@ -2486,7 +3533,18 @@ async fn drive_run(
     // stream (its token was cancelled); past it, a terminal Done is synthesized.
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
     let mut interrupted = false;
+    // This turn's usage-limit signal (the driver's structured event) and
+    // its latest error text (what the engine classifies when no driver
+    // said): read when the turn ends errored.
+    let mut turn_limit: Option<(Option<chrono::DateTime<chrono::Utc>>, Option<String>)> = None;
+    let mut turn_error: Option<String> = None;
     let mut saw_session_started = false;
+    // Receipt bookkeeping for the turn in flight, stamped on its entry when
+    // it ends ([`stamp_turn_stats`]). The harness-reported model outlives
+    // turns: a parked session doesn't announce itself again.
+    let mut turn_usage: Option<zeron_doc::TurnUsage> = None;
+    let mut turn_wait = TurnWait::default();
+    let mut session_model: Option<String> = None;
     // Liveness heartbeat: this loop RUNNING is proof the harness stream is
     // open, so freshness must not depend on events arriving. Silent stretches
     // are normal and UNBOUNDED — a long tool call, redacted thinking, an
@@ -2598,6 +3656,9 @@ async fn drive_run(
     // into Streaming. Only a steer (UserMessage) legitimately REOPENS a
     // settled subagent: it announces more work is coming.
     let mut settled_subagents: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Tagged ids that failed the spawn gate ([`is_chat_spawn`]): not looked
+    // up again until a call with that id folds.
+    let mut foreign_subagents: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Live subagent sinks, parent tool-use id → transcript doc state.
     let mut subagents: std::collections::HashMap<String, SubagentSink> =
         std::collections::HashMap::new();
@@ -2608,9 +3669,23 @@ async fn drive_run(
     // The driver's background-task count, mirrored onto the session row so
     // clients hold "done" while work is still live.
     let mut background = BackgroundReport::default();
+    // Idle compaction (`crate::idle_compaction`): the cache clock and context
+    // size of this runtime, and whether a compaction is under way.
+    let mut idle_compact =
+        crate::idle_compaction::Tracker::new(crate::idle_compaction::Knobs::from_env());
+    if !resume_state.idle {
+        idle_compact.turn_started(Utc::now());
+    }
+    // When the user's own idleness began, kept across an idle compaction's
+    // park: the compaction is not activity, so the reaper keeps that schedule.
+    let mut compact_origin: Option<tokio::time::Instant> = None;
+    let mut reap_origin: Option<tokio::time::Instant> = None;
 
     let mut final_completed_turn = None;
     let final_status = loop {
+        if idle_since.is_none() {
+            reap_origin = None;
+        }
         inner.set_background_tasks(
             &chat_id,
             background.next(
@@ -2622,6 +3697,18 @@ async fn drive_run(
         let event: AgentEvent = if let Some(event) = prepared_events.pop_front() {
             event
         } else {
+            // A parked chat's idle compaction, when one is due: how long to
+            // wait (re-read off the wall clock at least every MAX_SLEEP), and
+            // the instant the idle reaper must not beat.
+            let compact_due = (idle_since.is_some()
+                && !idle_compact.compacting()
+                && inner.idle_compaction_on(harness_id, &chat_id, idle_compact.knobs()))
+            .then(|| idle_compact.due_at())
+            .flatten()
+            .map(|due| (due - Utc::now()).to_std().unwrap_or_default());
+            let compact_wait = compact_due.map(|wait| wait.min(crate::idle_compaction::MAX_SLEEP));
+            let compact_deadline = compact_due.map(|wait| tokio::time::Instant::now() + wait);
+            let compaction_holds_reaper = idle_compact.holds_reaper();
             let raw_event = tokio::select! {
                 biased;
                 changed = cancel_rx.changed(), if !interrupted => {
@@ -2665,6 +3752,7 @@ async fn drive_run(
                 _ = tokio::time::sleep_until(tokio::time::Instant::now()),
                     if idle_since.is_some()
                         && !resume_state.voice_active.live()
+                        && !compaction_holds_reaper
                         && inner.registry.update_pending(harness_id)
                         && !turn.background_live()
                         && (subagents.is_empty()
@@ -2679,6 +3767,42 @@ async fn drive_run(
                     }
                     break SessionStatus::Idle;
                 }
+                // Idle compaction: the cache is about to expire on a large
+                // parked context. Re-checked on the wall clock, then against
+                // everything that keeps a chat from being idle.
+                _ = tokio::time::sleep(compact_wait.unwrap_or_default()),
+                    if compact_wait.is_some() && !resume_state.voice_active.live() =>
+                {
+                    let now = Utc::now();
+                    if idle_compact.due_at().is_none_or(|due| now < due) {
+                        continue;
+                    }
+                    if !idle_compact.still_warm(now) {
+                        tracing::info!(chat = %chat_id, "idle compaction skipped: the prompt cache expires too soon");
+                        idle_compact.skip();
+                        continue;
+                    }
+                    if let Some(reason) = inner.idle_compaction_blocker(&chat_id, &run_id, harness_id) {
+                        tracing::info!(chat = %chat_id, reason, "idle compaction waits");
+                        idle_compact.retry_later(now);
+                        continue;
+                    }
+                    if !inner.start_idle_compaction(&chat_id, &run_id, harness_id) {
+                        idle_compact.retry_later(now);
+                        continue;
+                    }
+                    tracing::info!(
+                        chat = %chat_id,
+                        expires_at = ?idle_compact.expires_at(),
+                        "idle compaction started before the prompt cache expires"
+                    );
+                    idle_compact.requested();
+                    compact_origin = idle_since;
+                    // Working now, not at the confirmation: the queue holds
+                    // from this moment.
+                    inner.set_status(&chat_id, SessionStatus::Working, true);
+                    continue;
+                }
                 // Idle reaper (godspeed SESSION_IDLE_MS): a parked persistent session
                 // nobody returned to within its window releases its child. The turn
                 // was finalized at Done, so this end is clean — no aborted stamp.
@@ -2688,14 +3812,20 @@ async fn drive_run(
                 _ = tokio::time::sleep_until(
                     {
                         let window = if subagents.is_empty() { session_idle } else { subagent_silence };
+                        // After an idle compaction, the user's idleness sets
+                        // the schedule; a compaction still to come waits.
                         let base = idle_since
-                            .map(|at| at.max(last_subagent_activity.unwrap_or(at)) + window);
+                            .map(|at| reap_origin.unwrap_or(at))
+                            .map(|at| at.max(last_subagent_activity.unwrap_or(at)) + window)
+                            .map(|base| compact_deadline.map_or(base, |due| base.max(due)));
                         match (base, reap_deferred_until) {
                             (Some(base), Some(deferred)) => base.max(deferred),
                             (base, deferred) => base.or(deferred).unwrap_or_else(tokio::time::Instant::now),
                         }
                     }
-                ), if idle_since.is_some() && !resume_state.voice_active.live() => {
+                ), if idle_since.is_some()
+                    && !resume_state.voice_active.live()
+                    && !compaction_holds_reaper => {
                     // A call that began after this wait was armed holds it off.
                     if resume_state.voice_active.live() {
                         continue;
@@ -2729,7 +3859,12 @@ async fn drive_run(
                     }
                     break SessionStatus::Idle;
                 }
-                Some(event) = engine_rx.recv() => event,
+                // Engine-made events are final: a `show_image` image is
+                // already in uploads, outside the generated-image intake root.
+                Some(event) = engine_rx.recv() => {
+                    prepared_events.push_back(event);
+                    continue;
+                }
                 next = stream.next() => match next {
                     Some(Ok(event)) => event,
                     // A stream error while PARKED is a post-turn child death —
@@ -2836,7 +3971,23 @@ async fn drive_run(
                             tracing::warn!(chat = %chat_id, error = %err, "quiesce segment finish failed");
                         }
                         inner.note_message(&chat_id, &folded_text(&folded));
+                        stamp_turn_stats(
+                            &inner,
+                            doc_ref,
+                            &chat_id,
+                            &entry_id,
+                            TurnFacts {
+                                harness: harness_id,
+                                session_model: session_model.as_deref(),
+                                request_model: request_model.as_deref(),
+                                request_effort,
+                                usage: turn_usage.take(),
+                                wait_ms: turn_wait.finish(),
+                            },
+                        );
                     }
+                    turn_usage = None;
+                    turn_wait = TurnWait::default();
                     folded.clear();
                     dirty = false;
                     entry_id = new_id();
@@ -2861,6 +4012,39 @@ async fn drive_run(
             };
             event
         };
+
+        // ── usage limits ───────────────────────────────────────────────
+        // Engine state (the chat's Limited marker), never stream traffic:
+        // viewports can't decode it and the transcript has the error. A
+        // subagent's own limit stays its own (t3code #15665): only the
+        // parent turn's end decides the chat.
+        match &event {
+            AgentEvent::UsageLimit { reset_at, window } => {
+                turn_limit = Some((*reset_at, window.clone()));
+                continue;
+            }
+            // Idle-compaction state, never stream traffic either.
+            AgentEvent::PromptCache { ttl_secs } => {
+                idle_compact.note_ttl(*ttl_secs);
+                continue;
+            }
+            AgentEvent::CompactionSummary { text } => {
+                idle_compact.note_summary(text);
+                continue;
+            }
+            AgentEvent::Subagent { event: nested, .. }
+                if matches!(
+                    nested.as_ref(),
+                    AgentEvent::UsageLimit { .. }
+                        | AgentEvent::PromptCache { .. }
+                        | AgentEvent::CompactionSummary { .. }
+                ) =>
+            {
+                continue;
+            }
+            AgentEvent::Error { message } => turn_error = Some(message.clone()),
+            _ => {}
+        }
 
         // ── subagent routing ───────────────────────────────────────────
         // Tagged events NEVER fold into the parent transcript: they stream
@@ -2908,6 +4092,14 @@ async fn drive_run(
             // would link the chip to that never-created doc (an empty tab
             // on click).
             let done_only = !sink_known && matches!(sub_event.as_ref(), AgentEvent::Done { .. });
+            let opens_sink =
+                !sink_known && !done_only && !foreign_subagents.contains(parent_tool_use_id) && {
+                    let spawn = is_chat_spawn(parent_tool_use_id, &folded, doc_ref);
+                    if !spawn {
+                        foreign_subagents.insert(parent_tool_use_id.clone());
+                    }
+                    spawn
+                };
             if chip_streaming {
                 if !sink_known && !done_only {
                     for p in folded.iter_mut() {
@@ -2936,7 +4128,7 @@ async fn drive_run(
                 }
             }
             // Open the sink lazily; an open failure degrades to chip-only.
-            if !sink_known && !done_only {
+            if opens_sink {
                 let opened = inner.doc_host().and_then(|host| match host.open(&sub_id) {
                     Ok(handle) => Some(handle.writer()),
                     Err(err) => {
@@ -3070,6 +4262,7 @@ async fn drive_run(
         }
         // Capacity/occupancy can settle after Done; updating it must not reopen a turn.
         if let AgentEvent::ContextUsage { tokens, window } = &event {
+            idle_compact.note_context(*tokens, *window);
             if let Err(err) = doc_ref.update_context_usage(*tokens, *window) {
                 tracing::warn!(%chat_id, error = %err, "context usage write failed");
             }
@@ -3119,6 +4312,7 @@ async fn drive_run(
                 );
                 idle_since = None;
                 self_continued_turn = true;
+                idle_compact.turn_started(Utc::now());
                 // The park cleared the fold; rotate to a fresh entry and
                 // fall through — this event is the new segment's first part.
                 entry_id = new_id();
@@ -3188,11 +4382,36 @@ async fn drive_run(
                     continue;
                 }
                 seen_tools.insert(id.clone());
+                // This call may be (or become) a spawn: look again.
+                foreign_subagents.remove(id);
             }
             AgentEvent::ToolResult { id, .. }
                 if !in_segment(&folded, id) && seen_tools.contains(id) =>
             {
                 continue;
+            }
+            _ => {}
+        }
+        match &event {
+            AgentEvent::ToolCall { id, .. }
+                if id != zeron_proto::LIVE_PLAN_TOOL_ID && !closed_tools.contains(id) =>
+            {
+                if open_tools.insert(id.clone()) {
+                    publish_open(&open_tools);
+                }
+            }
+            AgentEvent::ToolResult { id, .. } => {
+                closed_tools.insert(id.clone());
+                if open_tools.remove(id) {
+                    publish_open(&open_tools);
+                }
+            }
+            AgentEvent::Done { .. } => {
+                closed_tools.clear();
+                if !open_tools.is_empty() {
+                    open_tools.clear();
+                    publish_open(&open_tools);
+                }
             }
             _ => {}
         }
@@ -3261,6 +4480,14 @@ async fn drive_run(
             // A steer boundary means a real prompt owns the turn again — its
             // Done will come; the short self-continued window stands down.
             self_continued_turn = false;
+            // A message that reached the agent mid-compaction starts its turn
+            // here: the compaction's turn ended at this boundary, with no
+            // Done of its own. Its segment is the compaction's row.
+            let compaction_ended = idle_compact.is_running();
+            if compaction_ended {
+                folded = vec![idle_compact.finish(&folded, None)];
+                inner.end_idle_compaction(&chat_id, &run_id);
+            }
             if let Err(err) = finish_segment(
                 doc_ref,
                 writer.take(),
@@ -3272,7 +4499,9 @@ async fn drive_run(
             ) {
                 tracing::warn!(chat = %chat_id, error = %err, "segment finish failed");
             }
-            inner.note_message(&chat_id, &folded_text(&folded));
+            if !compaction_ended {
+                inner.note_message(&chat_id, &folded_text(&folded));
+            }
             folded.clear();
             dirty = false;
             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
@@ -3287,6 +4516,15 @@ async fn drive_run(
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
                 .and_then(|h| lock(&h.routed_steers).pop_front());
+            // The engine's own `/compact` began; anything else is a real turn.
+            if confirmed
+                .as_ref()
+                .is_some_and(|steer| steer.idle_compaction)
+            {
+                idle_compact.running();
+            } else {
+                idle_compact.turn_started(Utc::now());
+            }
             // Consumed: a steer carrying the fork history delivered it to
             // this runtime's provider session.
             if confirmed.is_some_and(|steer| steer.fork_history)
@@ -3302,9 +4540,15 @@ async fn drive_run(
 
         match &event {
             AgentEvent::SessionStarted {
-                session_id, cwd, ..
+                session_id,
+                cwd,
+                model,
+                ..
             } => {
                 saw_session_started = true;
+                if !model.trim().is_empty() {
+                    session_model = Some(model.trim().to_owned());
+                }
                 // The event's own cwd (where the harness actually created the
                 // session) scopes the stored id, not the request's.
                 inner.remember_harness_session(&chat_id, session_id, cwd);
@@ -3322,9 +4566,16 @@ async fn drive_run(
                 // before the parked gate.
                 let approval = questions.iter().any(UserInputQuestion::is_approval);
                 inner.set_awaiting_input(&chat_id, approval);
+                turn_wait.open();
             }
             AgentEvent::InputResolved { .. } => {
                 inner.set_status(&chat_id, SessionStatus::Working, false);
+                turn_wait.close();
+            }
+            // The agent sends its next request with this result.
+            AgentEvent::ToolResult { .. } => idle_compact.tool_result(Utc::now()),
+            AgentEvent::Usage { .. } if usage_covers_turn(harness_id) => {
+                turn_usage = zeron_doc::TurnUsage::from_event(&event);
             }
             _ => {}
         }
@@ -3364,6 +4615,26 @@ async fn drive_run(
                 DoneStatus::Interrupted => MessageStatus::Aborted,
                 DoneStatus::Completed | DoneStatus::Errored => MessageStatus::Complete,
             };
+            // The end of an idle compaction's turn: its whole entry is the
+            // compaction's quiet row, and nothing about it is news to the
+            // user (no preview, no title, no completion ping). The queue it
+            // held flows again before the status settles.
+            let compaction_turn = idle_compact.compacting();
+            if compaction_turn {
+                let error = match (status, &event) {
+                    (DoneStatus::Completed, _) => None,
+                    (DoneStatus::Interrupted, _) => Some("stopped".to_owned()),
+                    (DoneStatus::Errored, AgentEvent::Done { error, .. }) => error
+                        .clone()
+                        .or_else(|| turn_error.clone())
+                        .or_else(|| Some(String::new())),
+                    (DoneStatus::Errored, _) => Some(String::new()),
+                };
+                folded = vec![idle_compact.finish(&folded, error)];
+                inner.end_idle_compaction(&chat_id, &run_id);
+                turn_limit = None;
+                turn_error = None;
+            }
             // No dangling chips: a run that ends for ANY reason (completed,
             // errored, interrupted) terminally resolves its input parts — an
             // unresolved question must not outlive the run that asked it
@@ -3389,8 +4660,28 @@ async fn drive_run(
                 ) {
                     tracing::warn!(chat = %chat_id, error = %err, "final segment finish failed");
                 }
-                inner.note_message(&chat_id, &folded_text(&folded));
+                if !compaction_turn {
+                    inner.note_message(&chat_id, &folded_text(&folded));
+                    // Claude reports no usage for a compaction (its result
+                    // says zero), so it gets no receipt either.
+                    stamp_turn_stats(
+                        &inner,
+                        doc_ref,
+                        &chat_id,
+                        &entry_id,
+                        TurnFacts {
+                            harness: harness_id,
+                            session_model: session_model.as_deref(),
+                            request_model: request_model.as_deref(),
+                            request_effort,
+                            usage: turn_usage.take(),
+                            wait_ms: turn_wait.finish(),
+                        },
+                    );
+                }
             }
+            turn_usage = None;
+            turn_wait = TurnWait::default();
             if *status == DoneStatus::Completed {
                 // A cleanly completed turn resets the auto-resume revival
                 // budget: only consecutive crash-revive-crash cycles spend it.
@@ -3399,9 +4690,16 @@ async fn drive_run(
             // Exchange completed on an untitled chat → name it (fire-and-forget;
             // interrupted/errored turns never trigger naming).
             if *status == DoneStatus::Completed
+                && !compaction_turn
                 && let Some(titles) = inner.titles.get()
             {
-                titles.maybe_generate(&chat_id, harness_id, &user_prompt, &run_cwd);
+                titles.maybe_generate(
+                    &chat_id,
+                    harness_id,
+                    &user_prompt,
+                    &run_cwd,
+                    inner.doc_host(),
+                );
             }
             // A turn stopped in place: the runtime lives on, parked like a
             // completed turn. Steers it had accepted but not yet delivered
@@ -3410,13 +4708,25 @@ async fn drive_run(
             // Working forever.
             let stopped_in_place =
                 *status == DoneStatus::Interrupted && stops_turn_in_place && !interrupted;
+            // A steer that stopped the turn to be read at once
+            // (`SessionsEngine::steer_now`) takes them to deliver again
+            // ahead of itself: they were sent first, and still go.
             if stopped_in_place
-                && let Some(ledger) = lock(&inner.runs)
+                && let Some((ledger, redeliver_on_stop, redeliver)) = lock(&inner.runs)
                     .get(&chat_id)
                     .filter(|h| h.run_id == run_id)
-                    .map(|h| h.routed_steers.clone())
+                    .map(|h| {
+                        (
+                            h.routed_steers.clone(),
+                            h.redeliver_on_stop.clone(),
+                            h.redeliver.clone(),
+                        )
+                    })
             {
-                lock(&ledger).clear();
+                let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
+                if redeliver_on_stop.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    lock(&redeliver).extend(cancelled);
+                }
             }
             // An accepted steer awaiting its boundary owns the continuation:
             // the previous Done is an internal handoff, not a completion ping.
@@ -3427,13 +4737,16 @@ async fn drive_run(
             let completed_turn = (*status == DoneStatus::Completed
                 && !interrupted
                 && turn_was_active
+                && !compaction_turn
                 && !pending_steer
                 && !inner.continues_with_sent_message(&chat_id))
             .then(|| entry_id.clone());
             // PERSISTENT SESSION: a cleanly completed turn on a steerable
             // harness PARKS instead of ending — child + mailbox stay warm for
             // the next routed dispatch; per-turn state resets for it.
-            if (*status == DoneStatus::Completed || stopped_in_place)
+            // A failed idle compaction parks too: the runtime is fine, and
+            // the chat must not turn Errored over housekeeping.
+            if (*status == DoneStatus::Completed || stopped_in_place || compaction_turn)
                 && steerable
                 && !interrupted
                 && !inner.registry.update_pending(harness_id)
@@ -3447,6 +4760,15 @@ async fn drive_run(
                 idle_since = Some(tokio::time::Instant::now());
                 reap_deferred_until = None;
                 self_continued_turn = false;
+                if compaction_turn {
+                    reap_origin = compact_origin.take();
+                    // A moment for a message the compaction held to go out
+                    // before a reap that is already due.
+                    reap_deferred_until = Some(
+                        tokio::time::Instant::now()
+                            + session_idle.min(std::time::Duration::from_secs(15)),
+                    );
+                }
                 // Accepted steers still own this runtime. Publishing Idle
                 // here lets the ordinary queue overtake that continuation.
                 inner.set_status_with_completion(
@@ -3460,6 +4782,38 @@ async fn drive_run(
                     completed_turn,
                 );
                 continue;
+            }
+            // A turn the provider refused for a usage limit: the driver's
+            // signal, else the error text read the same way (drivers with
+            // text-only failures). Reported before the Errored status
+            // publishes, so watchers see the marker with it.
+            let limit = std::mem::take(&mut turn_limit);
+            let error_text = std::mem::take(&mut turn_error);
+            if *status == DoneStatus::Errored && !interrupted {
+                let done_error = match &event {
+                    AgentEvent::Done { error, .. } => error.clone(),
+                    _ => None,
+                };
+                let now = chrono::Utc::now();
+                let limit = limit.or_else(|| {
+                    done_error
+                        .iter()
+                        .chain(error_text.iter())
+                        .find_map(|text| zeron_harness::limits::classify(text, now))
+                        .map(|hit| (hit.reset_at, None))
+                });
+                if let Some((reset_at, window)) = limit
+                    && let Some(listener) = inner.limit_listener.get()
+                {
+                    listener(
+                        &chat_id,
+                        crate::limit_recovery::LimitSignal {
+                            reset_at,
+                            window,
+                            harness: harness_id,
+                        },
+                    );
+                }
             }
             final_completed_turn = completed_turn;
             break match status {
@@ -3518,6 +4872,8 @@ async fn drive_run(
     } else {
         orphans
     };
+    // An idle compaction that never ran is not owed to anyone.
+    let orphans: Vec<RoutedSteer> = orphans.into_iter().filter(|s| !s.idle_compaction).collect();
     if !orphans.is_empty() {
         // The dying run accepted these into its mailbox but never confirmed a
         // Steered boundary (idle-reaper race, a mid-turn error discarding
@@ -3572,6 +4928,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_mcp_server_leaves_preview_tools_out_without_a_window() {
+        let windowed =
+            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", true);
+        assert_eq!(windowed.args, ["mcp"]);
+        assert_eq!(windowed.env["GODSPEED_CHAT_ID"], "chat-1");
+        assert!(!windowed.env.contains_key(zeron_proto::MCP_PREVIEW_ENV));
+        let headless =
+            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", false);
+        assert_eq!(headless.env[zeron_proto::MCP_PREVIEW_ENV], "0");
+    }
+
+    #[test]
     fn cursor_recovery_converts_rich_messages_before_json_encoding() {
         let doc = zeron_doc::SessionDoc::init("cursor-rich-recovery").unwrap();
         let skill = zeron_proto::invocation::Invocation::Skill {
@@ -3593,6 +4961,7 @@ mod tests {
             status: None,
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         })
         .unwrap();
         let current = format!("Current {skill}\nKeep **Markdown**");
@@ -3634,6 +5003,7 @@ mod tests {
                 status: None,
                 continuation_of: None,
                 duration_ms: None,
+                turn_stats: None,
             })
             .unwrap();
         }
@@ -3660,6 +5030,45 @@ mod tests {
             "an unacknowledged prompt after an older checkpoint must survive"
         );
         assert_eq!(doc.read_entries().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn cursor_history_stops_at_a_fresh_session() {
+        let doc = zeron_doc::SessionDoc::init("cursor-cleared").unwrap();
+        let marker = format!("{}1", zeron_doc::FRESH_SESSION_ENTRY_PREFIX);
+        for (id, role, text) in [
+            ("u1", zeron_doc::MessageRole::User, "before the clear"),
+            (
+                marker.as_str(),
+                zeron_doc::MessageRole::System,
+                "New session",
+            ),
+            ("u2", zeron_doc::MessageRole::User, "after the clear"),
+            ("u3", zeron_doc::MessageRole::User, "current request"),
+        ] {
+            doc.push_message(&zeron_doc::SessionMessageEntry {
+                id: id.into(),
+                role,
+                parts: vec![zeron_doc::MessagePart::Text {
+                    id: format!("{id}-text"),
+                    text: text.into(),
+                }],
+                created_at: 0,
+                device_id: "test".into(),
+                status: None,
+                continuation_of: None,
+                duration_ms: None,
+                turn_stats: None,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            super::cursor_unstarted_history(&doc, "u2", "after the clear", false).unwrap(),
+            "after the clear"
+        );
+        let prompt = super::cursor_unstarted_history(&doc, "u3", "current request", false).unwrap();
+        assert!(prompt.contains("after the clear"));
+        assert!(!prompt.contains("before the clear"));
     }
 
     use zeron_proto::{HarnessId, RunRequest, SandboxLevel};
@@ -3870,6 +5279,7 @@ mod tests {
 
     fn request() -> RunRequest {
         RunRequest {
+            instance: None,
             mcp: None,
             prompt: "first".into(),
             harness: None,
@@ -3883,7 +5293,98 @@ mod tests {
             attachments: Vec::new(),
             worktree: None,
             access: None,
+            env: Default::default(),
         }
+    }
+
+    #[test]
+    fn folder_spellings_are_the_same_directory() {
+        assert!(super::same_dir("/Users/dev", "/Users/dev/"));
+        assert!(super::same_dir("/", "//"));
+        assert!(!super::same_dir("/Users/dev", "/Users/dev2"));
+        assert!(!super::same_dir("", "/"));
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real");
+            std::fs::create_dir(&real).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(super::same_dir(
+                &real.to_string_lossy(),
+                &link.to_string_lossy()
+            ));
+        }
+    }
+
+    #[test]
+    fn a_remote_send_lines_up_with_the_live_runtime() {
+        let mut live = request();
+        live.cwd = "/Users/dev/project".into();
+        live.access = Some(zeron_proto::RunAccess {
+            mode: zeron_proto::AccessMode::AutoAcceptEdits,
+            writable_roots: vec!["/Users/dev/.godspeed/agents/a1".into()],
+        });
+        // The phone: trailing slash, no roots, legacy access pair.
+        let mut next = request();
+        next.cwd = "/Users/dev/project/".into();
+        super::align_with_live(&mut next, &live);
+        assert_eq!(next.cwd, live.cwd);
+        assert_eq!(next.writable_roots(), live.writable_roots());
+        assert_eq!(
+            next.access_mode(),
+            zeron_proto::AccessMode::Auto,
+            "mode untouched"
+        );
+
+        // Roots the sender did name are its own.
+        let mut other = request();
+        other.access = Some(zeron_proto::RunAccess {
+            mode: zeron_proto::AccessMode::Auto,
+            writable_roots: vec!["/elsewhere".into()],
+        });
+        super::align_with_live(&mut other, &live);
+        assert_eq!(other.writable_roots(), ["/elsewhere".to_string()]);
+    }
+
+    #[test]
+    fn config_changes_name_each_field_and_redact_env() {
+        let live = request();
+        let mut next = request();
+        next.cwd = "/var".into();
+        next.set_access_mode(zeron_proto::AccessMode::FullAccess);
+        next.model = Some("grok-5".into());
+        next.model_options
+            .insert("fastMode".into(), serde_json::json!(true));
+        next.env.insert("API_TOKEN".into(), "s3cret".into());
+        let changes = super::config_changes(HarnessId::Mock, &live, HarnessId::Mock, &next);
+        let joined = changes.join("; ");
+        assert!(joined.contains(r#"cwd "/tmp" -> "/var""#), "{joined}");
+        assert!(
+            joined.contains("access mode Auto -> FullAccess"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("model Some(\"grok-4.6\") -> Some(\"grok-5\")"),
+            "{joined}"
+        );
+        assert!(joined.contains("model option fastMode"), "{joined}");
+        assert!(
+            joined.contains("env API_TOKEN changed (value redacted)"),
+            "{joined}"
+        );
+        assert!(!joined.contains("s3cret"), "{joined}");
+        // Spellings of one option value are no change.
+        let mut respelled = request();
+        respelled
+            .model_options
+            .insert("fastMode".into(), serde_json::json!("true"));
+        let mut base = request();
+        base.model_options
+            .insert("fastMode".into(), serde_json::json!(true));
+        assert!(
+            super::config_changes(HarnessId::Mock, &base, HarnessId::Mock, &respelled).is_empty()
+        );
     }
 
     struct IdleStartupFixture {
@@ -4220,6 +5721,163 @@ mod tests {
         }
     }
 
+    #[test]
+    fn turn_wait_counts_overlapping_requests_once() {
+        let mut wait = super::TurnWait::default();
+        assert_eq!(wait.finish(), None, "no question, no wait");
+        wait.open();
+        wait.open();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        wait.close();
+        // Still one open: the clock keeps running until the last closes.
+        assert!(wait.since.is_some());
+        wait.close();
+        let first = wait.total;
+        assert!(first >= std::time::Duration::from_millis(15));
+        // A request still open at turn end waited until the end.
+        wait.open();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let ms = wait.finish().unwrap();
+        assert!(ms as u128 >= first.as_millis() + 5, "{ms}");
+        assert_eq!(wait.finish(), None, "finish resets");
+    }
+
+    #[test]
+    fn receipt_model_prefers_a_concrete_pick_then_the_harness_report() {
+        use super::receipt_model;
+        assert_eq!(
+            receipt_model(Some("claude-opus-5-5"), Some("claude-opus-4-8"), None).as_deref(),
+            Some("claude-opus-5-5")
+        );
+        // An alias pick defers to what actually ran.
+        assert_eq!(
+            receipt_model(Some("opus"), Some("claude-opus-5-5"), None).as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            receipt_model(None, None, Some("gpt-5.5")).as_deref(),
+            Some("gpt-5.5")
+        );
+        assert_eq!(receipt_model(Some("opus"), None, None).as_deref(), Some("opus"));
+        assert_eq!(receipt_model(None, Some("  "), None), None);
+        assert!(super::usage_covers_turn(HarnessId::ClaudeCode));
+        assert!(super::usage_covers_turn(HarnessId::Codex));
+        assert!(!super::usage_covers_turn(HarnessId::Pi));
+        assert!(!super::usage_covers_turn(HarnessId::Opencode));
+    }
+
+    // A finished turn stamps its receipt numbers on its entry: the model the
+    // harness reported, the run's effort, the turn's usage and its wait.
+    #[tokio::test]
+    async fn finished_turn_stamps_its_stats_on_the_entry() {
+        use super::*;
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let core =
+            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+                .unwrap();
+        let chat = "chat-turn-stats";
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        for event in [
+            AgentEvent::SessionStarted {
+                harness: HarnessId::Mock,
+                model: "mock-1".into(),
+                tools: vec![],
+                cwd: "/tmp".into(),
+                session_id: "hs-1".into(),
+                assistant_message_id: "a1".into(),
+            },
+            AgentEvent::TextDelta {
+                text: "done".into(),
+            },
+            AgentEvent::Usage {
+                input_tokens: 12,
+                output_tokens: 34,
+                cache_read_tokens: Some(5_000),
+                cache_write_tokens: None,
+            },
+            AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            },
+        ] {
+            feed.send(event).unwrap();
+        }
+        let handle = core.doc_host.open(chat).unwrap();
+        let mut stats = None;
+        for _ in 0..100 {
+            stats = handle
+                .doc()
+                .read_entries()
+                .unwrap()
+                .into_iter()
+                .find_map(|entry| entry.turn_stats);
+            if stats.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let stats = stats.expect("turn stats stamped");
+        assert_eq!(stats.harness.as_deref(), Some("mock"));
+        // No chat config row here: what the harness reported running beats
+        // the bare request.
+        assert_eq!(stats.model.as_deref(), Some("mock-1"));
+        assert_eq!(stats.effort.as_deref(), Some("high"));
+        assert_eq!(
+            stats.usage,
+            Some(zeron_doc::TurnUsage {
+                input_tokens: 12,
+                output_tokens: 34,
+                cache_read_tokens: Some(5_000),
+                cache_write_tokens: None,
+            })
+        );
+        assert_eq!(stats.wait_ms, None);
+        // The harness session rides along for the usage history's dedupe,
+        // and the history hears about the turn.
+        assert_eq!(stats.session_id.as_deref(), Some("hs-1"));
+        assert!(core.usage_history.noted(chat));
+        // An index over this engine's chats (no agent logs) reads the turn:
+        // from the live doc when noted, and from the saved snapshot in a
+        // backfill once the chat is a registry row.
+        let index = |name: &str| {
+            crate::UsageIndex::open(
+                &dir.path().join(name),
+                crate::UsageLogRoots::default(),
+                Some(crate::UsageDeps {
+                    store: core.doc_host.store(),
+                    workspace: core.workspace.clone(),
+                    doc_host: core.doc_host.clone(),
+                }),
+            )
+        };
+        let request = zeron_proto::UsageHistoryRequest {
+            range: zeron_proto::UsageRange::Today,
+            time_zone: Some("UTC".into()),
+        };
+        let live = index("usage-live");
+        live.note_turn(chat);
+        let history = live.history(request.clone()).await.unwrap();
+        assert_eq!(history.total.turns, 1);
+        assert_eq!(history.total.tokens.cache_read, 5_000);
+        core.workspace.create_chat(chat, None, None, None, None).unwrap();
+        core.doc_host.flush_all();
+        let backfill = index("usage-backfill");
+        let history = backfill.history(request).await.unwrap();
+        assert_eq!(history.total.turns, 1);
+        assert_eq!(history.by_provider[0].label, "Mock");
+        core.sessions.shutdown().await;
+    }
+
     // A tagged subagent event that folds to NO parts used to leave its sink
     // dirty forever: the commit branch's guard stayed true on a deadline in
     // the past and the run loop burned a core until real content arrived.
@@ -4250,33 +5908,175 @@ mod tests {
             assistant_message_id: "a1".into(),
         })
         .unwrap();
-        feed.send(AgentEvent::Subagent {
-            parent_tool_use_id: "tool-1".into(),
-            event: Box::new(AgentEvent::ReasoningDelta {
-                text: String::new(),
-            }),
+        // A background subagent's shape: its spawn's turn ends, and it speaks
+        // after the parent's last commit window, so its sink wakes with the
+        // parent clean, parked and past its deadline.
+        feed.send(AgentEvent::ToolCall {
+            id: "tool-1".into(),
+            call: zeron_proto::ToolCall::Unknown {
+                name: "Agent: probe".into(),
+                input: None,
+            },
         })
         .unwrap();
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(3 * STREAM_COMMIT_MS)).await;
+        // Empty events trickling in inside one window: the first must arm it
+        // rather than commit, and no later one commits on its own.
+        for _ in 0..12 {
+            feed.send(AgentEvent::Subagent {
+                parent_tool_use_id: "tool-1".into(),
+                event: Box::new(AgentEvent::ReasoningDelta {
+                    text: String::new(),
+                }),
+            })
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         // Well past several commit windows with the stream still open: the
         // loop must idle between commits, not spin on a past deadline.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let ticks = FLUSH_TICKS.with(|t| t.get());
         assert!(
             (1..=8).contains(&ticks),
-            "commit branch fired {ticks} times in 1s for one empty subagent event"
+            "commit branch fired {ticks} times in 1s for 12 empty subagent events"
         );
         assert_eq!(
-            core.sessions.session_status(chat).map(|s| s.status),
-            Some(SessionStatus::Working),
-            "stream still open, turn still running"
+            core.sessions
+                .session_status(chat)
+                .map(|s| (s.status, s.running_subagents)),
+            Some((SessionStatus::Idle, 1)),
+            "parked, with the subagent's sink open"
         );
-        feed.send(AgentEvent::Done {
-            status: DoneStatus::Completed,
+        core.sessions.shutdown().await;
+    }
+
+    /// The badge counts what the lanes card lists: this chat's spawn chips.
+    /// In the live claude 2.1.310 shape a forked skill streams under its
+    /// Skill call, and each agent it spawns under that agent's own call, a
+    /// chip of the skill's doc (#999: a chat badged "3" over an empty card).
+    #[tokio::test]
+    async fn running_subagents_count_only_this_chats_spawn_chips() {
+        use super::*;
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let core =
+            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+                .unwrap();
+        let chat = "chat-lanes";
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        let call = |id: &str, name: &str| AgentEvent::ToolCall {
+            id: id.into(),
+            call: zeron_proto::ToolCall::Unknown {
+                name: name.into(),
+                input: None,
+            },
+        };
+        let tagged = |parent: &str, event: AgentEvent| AgentEvent::Subagent {
+            parent_tool_use_id: parent.into(),
+            event: Box::new(event),
+        };
+        for event in [
+            started(),
+            // The Skill call, then its task start re-decoding it. A frame
+            // tagged before the re-decode stays foreign until the spawn
+            // folds, and the sink opens for the frames after it.
+            call("skill-1", "Skill"),
+            tagged("skill-1", text("early")),
+            call("skill-1", "Agent: /fanout"),
+            tagged(
+                "skill-1",
+                AgentEvent::UserMessage {
+                    text: "Fan out two agents.".into(),
+                },
+            ),
+            tagged("skill-1", call("nested-1", "Agent: alpha")),
+            tagged("skill-1", call("nested-2", "Agent: bravo")),
+            tagged("nested-1", text("sleeping")),
+            tagged("nested-2", text("sleeping")),
+            // A `forked-command-*` id no chip carries (a typed fork's, after its turn).
+            tagged("forked-command-fanout", text("the fork, replayed")),
+            text("fanned out"),
+        ] {
+            feed.send(event).unwrap();
+        }
+        let parts_of = |doc_id: &str| -> Vec<MessagePart> {
+            core.doc_host
+                .open(doc_id)
+                .ok()
+                .and_then(|h| h.doc().read_entries().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|e| e.parts)
+                .collect()
+        };
+        let skill_doc = subagent_doc_id(chat, "skill-1");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The closing text commits after everything before it was routed, and
+        // the skill's doc holds the agents it spawned, as chips.
+        while !parts_of(chat)
+            .iter()
+            .any(|p| matches!(p, MessagePart::Text { text, .. } if text == "fanned out"))
+            || parts_of(&skill_doc)
+                .iter()
+                .filter(|p| matches!(p, MessagePart::Tool { call, .. } if call.is_subagent_spawn()))
+                .count()
+                < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline, "the script routed");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let listed: Vec<String> = parts_of(chat)
+            .into_iter()
+            .filter_map(|p| match p {
+                MessagePart::Tool {
+                    call,
+                    subagent_ref: Some(doc),
+                    ..
+                } if call.is_subagent_spawn() => Some(doc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(listed, [skill_doc]);
+        assert_eq!(
+            core.sessions
+                .session_status(chat)
+                .map(|s| s.running_subagents),
+            Some(1),
+            "the badge counts what the lanes card lists"
+        );
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        core.sessions.shutdown().await;
+    }
+
+    fn done(status: DoneStatus) -> AgentEvent {
+        AgentEvent::Done {
+            status,
             result: None,
             error: None,
             session_id: None,
-        })
-        .unwrap();
-        core.sessions.shutdown().await;
+        }
+    }
+
+    fn started() -> AgentEvent {
+        AgentEvent::SessionStarted {
+            harness: HarnessId::Mock,
+            model: "m".into(),
+            tools: vec![],
+            cwd: "/tmp".into(),
+            session_id: "hs".into(),
+            assistant_message_id: "a".into(),
+        }
+    }
+
+    fn text(s: &str) -> AgentEvent {
+        AgentEvent::TextDelta { text: s.into() }
     }
 }

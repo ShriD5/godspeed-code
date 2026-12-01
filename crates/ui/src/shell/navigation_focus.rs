@@ -35,7 +35,7 @@ impl NavigationFocus {
 /// Capture establishes a fallback before child listeners run. Inputs can
 /// claim focus during bubbling, including listeners that stop propagation.
 /// Clicking within an already focused input must not blur it first.
-fn focus_navigation_scope(scope: &FocusHandle, window: &mut Window, cx: &mut App) {
+pub(super) fn focus_navigation_scope(scope: &FocusHandle, window: &mut Window, cx: &mut App) {
     if !scope.contains_focused(window, cx) {
         window.focus(scope, cx);
     }
@@ -91,7 +91,7 @@ impl Shell {
         let right_open = match self.route {
             Route::Chat => self.right_pane_open(cx),
             Route::PullRequests => self.pull_request_pane_open(),
-            Route::Settings(_) => false,
+            Route::Settings(_) | Route::Inbox => false,
         };
         if matches!(self.route, Route::Settings(_)) {
             (self.settings_focus.clone(), self.unfocused.clone())

@@ -78,6 +78,7 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
             observed_at: now,
         }),
         config: Some(ChatConfig {
+            instance: None,
             harness: HarnessId::ClaudeCode,
             model: Some("claude-opus-5".into()),
             reasoning: None,
@@ -94,6 +95,8 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         last_seen_at: Some(now),
         room_gen: Some(2),
         parent_chat_id: None,
+        limit: None,
+        lifecycle: Default::default(),
     };
     (device, space, chat)
 }
@@ -274,6 +277,7 @@ fn host_answers(edge: &MockEdge, host_doc: &LoroDoc) -> Option<String> {
         status: Some(zeron_doc::MessageStatus::Complete),
         continuation_of: None,
         duration_ms: None,
+        turn_stats: None,
     };
     session
         .push_message(&entry(&message_id, MessageRole::User, "ios-live", &prompt))
@@ -974,6 +978,7 @@ async fn immediate_exit_after_first_send_recovers_new_chat_on_each_host_platform
                     space_id: SPACE.into(),
                 },
                 config: Some(ChatConfig {
+                    instance: None,
                     harness,
                     model: None,
                     reasoning: None,

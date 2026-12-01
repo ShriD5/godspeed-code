@@ -366,7 +366,7 @@ async fn snapshot_git(
     args: &[&str],
     stdin: Option<Vec<u8>>,
 ) -> std::io::Result<std::process::Output> {
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = tokio::process::Command::new(crate::git_program::git_program());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -385,6 +385,8 @@ async fn snapshot_git(
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
+    // A timed-out snapshot drops this future; take the real git down with it.
+    let _tree = crate::git_tree::GitTree::adopt(&child);
     if let Some(input) = stdin
         && let Some(mut pipe) = child.stdin.take()
     {

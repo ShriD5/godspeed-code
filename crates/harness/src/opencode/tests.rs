@@ -659,6 +659,7 @@ async fn v2_wire_streams_text_and_settles_on_execution_success() {
                     AgentEvent::Usage {
                         input_tokens,
                         output_tokens,
+                        ..
                     } => {
                         usage = Some((input_tokens, output_tokens));
                     }
@@ -1911,6 +1912,44 @@ async fn v2_question_forms_reach_the_user_and_are_answered() {
     }
 }
 
+/// A live 2.0.24 question form with several fields (from zeronsh/zeron#833):
+/// every field reaches the panel, the multiselect as a multi-select, and the
+/// reply keys each field, the multiselect as a value array.
+#[tokio::test]
+async fn v2_question_forms_answer_every_field_through_the_form_route() {
+    let mut wire = TurnWire::start_policy(false, true, false, Some(true)).await;
+    wire.request("/api/model").await;
+    wire.request("/prompt").await;
+    wire.v2(
+        "form.created",
+        json!({"form":{
+        "id":"frm_1","sessionID":"fixture","title":"Questions",
+        "metadata":{"kind":"question","tool":{"messageID":"msg_1","id":"call_1"}},
+        "fields":[
+            {"key":"q0","title":"Color","description":"Which color?","type":"string",
+             "options":[{"value":"Red","label":"Red","description":"warm"}],"custom":true},
+            {"key":"q1","title":"Toppings","description":"Pick some","type":"multiselect",
+             "options":[{"value":"A","label":"A"}],"custom":true}
+        ]}}),
+    );
+    let body = wire.posted("/api/session/fixture/form/frm_1/reply").await;
+    assert_eq!(body, json!({"answer":{"q0":"Yes","q1":["Yes"]}}));
+    let asked = wire.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].question, "Which color?");
+    assert!(!asked[0].multi_select);
+    assert_eq!(asked[1].header, "Toppings");
+    assert!(asked[1].multi_select);
+    while let Ok(Some(Ok(event))) =
+        tokio::time::timeout(Duration::from_millis(100), wire.events.recv()).await
+    {
+        assert!(
+            !matches!(event, AgentEvent::InputRequested { .. } | AgentEvent::InputResolved { .. }),
+            "{event:?}"
+        );
+    }
+}
+
 #[test]
 fn v2_form_answers_are_typed_and_respect_conditions() {
     let form = json!({"fields": [
@@ -2049,6 +2088,94 @@ async fn prompt_error_and_interrupt_before_busy_still_settle() {
     wire.request("/abort").await;
     wire.idle();
     assert_eq!(wire.done().await.0, DoneStatus::Interrupted);
+}
+
+/// Every event up to and including the turn's Done.
+async fn turn_events(wire: &mut TurnWire) -> Vec<AgentEvent> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events = Vec::new();
+        loop {
+            let event = wire.events.recv().await.unwrap().unwrap();
+            let done = matches!(event, AgentEvent::Done { .. });
+            events.push(event);
+            if done {
+                return events;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn usage_limits(events: &[AgentEvent]) -> Vec<&AgentEvent> {
+    events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::UsageLimit { .. }))
+        .collect()
+}
+
+/// A 429 `APIError` ends the turn limited, with the `retry-after` wait as
+/// its reset; one without a header has no reset; a context overflow that
+/// mentions limits is still just an error.
+#[tokio::test]
+async fn session_error_429s_end_the_turn_usage_limited() {
+    let mut wire = TurnWire::start(false).await;
+    wire.request("/prompt_async").await;
+    let before = chrono::Utc::now();
+    wire.bus.send(json!({"type":"session.error", "properties":{"sessionID":"fixture", "error":{"name":"APIError", "data":{"message":"Rate limit exceeded", "statusCode":429, "isRetryable":false, "responseHeaders":{"retry-after":"3600"}}}}})).unwrap();
+    wire.idle();
+    let events = turn_events(&mut wire).await;
+    let limits = usage_limits(&events);
+    assert_eq!(limits.len(), 1, "{events:?}");
+    let AgentEvent::UsageLimit { reset_at: Some(reset), .. } = limits[0] else {
+        panic!("a reset from retry-after: {limits:?}");
+    };
+    let wait = *reset - before;
+    assert!(wait >= chrono::TimeDelta::seconds(3590) && wait <= chrono::TimeDelta::seconds(3610));
+    assert!(matches!(events.last(), Some(AgentEvent::Done { status: DoneStatus::Errored, .. })));
+
+    let mut wire = TurnWire::start(false).await;
+    wire.request("/prompt_async").await;
+    wire.bus.send(json!({"type":"session.error", "properties":{"sessionID":"fixture", "error":{"name":"APIError", "data":{"message":"Too Many Requests", "statusCode":429}}}})).unwrap();
+    wire.idle();
+    let events = turn_events(&mut wire).await;
+    assert_eq!(
+        usage_limits(&events),
+        vec![&AgentEvent::UsageLimit { reset_at: None, window: None }]
+    );
+
+    let mut wire = TurnWire::start(false).await;
+    wire.request("/prompt_async").await;
+    wire.bus.send(json!({"type":"session.error", "properties":{"sessionID":"fixture", "error":{"name":"APIError", "data":{"message":"prompt is too long: context window exceeded (rate limit tier 2)", "statusCode":400}}}})).unwrap();
+    wire.idle();
+    let events = turn_events(&mut wire).await;
+    assert!(usage_limits(&events).is_empty(), "{events:?}");
+    assert!(matches!(events.last(), Some(AgentEvent::Done { status: DoneStatus::Errored, .. })));
+}
+
+/// OpenCode Go retries a plan limit forever; the driver gives up at the
+/// report threshold and ends the turn limited with the wait the message
+/// names, not after the generic retry cap.
+#[tokio::test]
+async fn retried_usage_limits_abort_early_as_limited() {
+    let mut wire = TurnWire::start_proto(false, true).await;
+    wire.request("/api/model").await;
+    wire.request("/prompt").await;
+    let before = chrono::Utc::now();
+    wire.v2("session.retry.scheduled", json!({"sessionID":"fixture","assistantMessageID":"m","attempt":RETRY_REPORT_ATTEMPT,"at":123,"error":{"type":"provider.api","message":"Usage limit reached for OpenCode Go. Try again in 2 hours."}}));
+    wire.request("/interrupt").await;
+    wire.v2(
+        "session.execution.succeeded",
+        json!({"sessionID":"fixture"}),
+    );
+    let events = turn_events(&mut wire).await;
+    let limits = usage_limits(&events);
+    let [AgentEvent::UsageLimit { reset_at: Some(reset), .. }] = limits.as_slice() else {
+        panic!("one limited end with a reset: {events:?}");
+    };
+    let wait = *reset - before;
+    assert!(wait >= chrono::TimeDelta::minutes(119) && wait <= chrono::TimeDelta::minutes(121));
+    assert!(matches!(events.last(), Some(AgentEvent::Done { status: DoneStatus::Errored, .. })));
 }
 
 #[tokio::test]

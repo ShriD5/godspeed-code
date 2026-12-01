@@ -36,6 +36,7 @@ async fn main() {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: "Use spawn_subagent to launch ONE subagent of type general with description \
                  'Viz probe' and prompt: 'Run the terminal command: echo viz-probe-ok && sleep 3. \
@@ -53,6 +54,7 @@ async fn main() {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
     let mut stream = AcpHarness::grok()
         .run(request, controls)

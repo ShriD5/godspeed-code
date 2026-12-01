@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Host-side answers to terminal queries (terminals/replies.rs).
+alacritty_terminal.workspace = true
 zeron-preview.workspace = true
 zeron-proto.workspace = true
 zeron-doc.workspace = true
@@ -36,6 +38,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 sha2.workspace = true
 reqwest.workspace = true
 ignore.workspace = true
+globset = "0.4"
 fff-search.workspace = true
 # Always-on agents: 5-field cron evaluated in IANA time zones (DST-aware).
 croner = "4"
@@ -43,13 +46,18 @@ chrono-tz = "0.10"
 
 same-file = "1"
 tempfile.workspace = true
+# `show_image` reads a shown image's size from its header (already in the
+# tree with these decoders via zeron-ui).
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+# The client cargo and rustc use, for the shared build slots' pool tests.
+jobserver = "0.1"
 zeron-mcp.workspace = true
 zeron-harness = { workspace = true, features = ["installer-fixture"] }
 # Paused-clock tests (the 30-minute idle reaper).

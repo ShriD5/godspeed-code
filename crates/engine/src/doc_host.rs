@@ -38,9 +38,8 @@ use zeron_proto::{ConversationSourceContext, HarnessId, UserInputAnswer, UserInp
 use zeron_sync::DocsStore;
 
 use crate::http_error::describe_http_error;
-use crate::project_actions::{
-    ProjectActionSetupHandoff, ProjectActionsStore, launch_project_setup_action,
-};
+use crate::project_actions::{ProjectActionSetupHandoff, ProjectActionsStore};
+use crate::worktree_env::{ProjectScope, WorktreeEnvironments};
 use crate::sessions::{SessionsEngine, SteerOutcome};
 use crate::workspace_host::WorkspaceHost;
 use crate::{EngineError, Terminals, new_id, now_ms};
@@ -75,6 +74,42 @@ const SYNC_QUANTUM_MS: i64 = 30_000;
 const ACTIVE_SYNC_CAP: usize = 28;
 const SYNC_ADMISSION_BATCH: usize = 4;
 const SYNC_CATCH_UP_QUANTUM_MS: i64 = 300_000;
+/// Beside the journals dir: chats whose docs were verified healthy.
+const SALVAGE_LEDGER_FILE: &str = "transcript-salvage.json";
+/// Spacing between recovery attempts, and the first pause between passes.
+const SALVAGE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest pause between recovery passes while some salvage keeps failing.
+const SALVAGE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Which journals the boot salvage already found healthy: chat id → the
+/// journal's size and mtime at that moment. A doc only loses its transcript
+/// in a session that also wrote its journal, so an unchanged journal needs no
+/// second look.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SalvageLedger {
+    verified: HashMap<String, JournalStamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct JournalStamp {
+    len: u64,
+    modified_ms: i64,
+}
+
+impl JournalStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |at| at.as_millis() as i64);
+        Self {
+            len: meta.len(),
+            modified_ms,
+        }
+    }
+}
 
 // All live-transport scenarios share the process budget, including tests in
 // sibling modules. Hold through shutdown so one fixture cannot rotate another.
@@ -282,6 +317,9 @@ struct DocHostInner {
     /// Uploads store (engine assembly) — resolves `pending://` attachment
     /// refs and jails transfer reads to the uploads dir.
     uploads: OnceLock<crate::uploads::Uploads>,
+    /// Local full-text index over transcripts (engine assembly): every doc
+    /// change notes its chat, purges drop it.
+    message_index: OnceLock<crate::MessageIndex>,
     /// Connectivity watch (`WatchConnectivity`): lazily-started monitor
     /// publishes the edge posture on change (see `watch_connectivity`).
     connectivity: OnceLock<watch::Sender<zeron_proto::Connectivity>>,
@@ -589,6 +627,7 @@ pub struct ChatDocHandle {
     /// explicit prompt or queue send resumes it; incidental doc/status changes
     /// must not turn Cancel into "send the next row".
     queue_paused: AtomicBool,
+    queue_fail_paused: AtomicBool,
     /// True when the doc changed while nobody watched: the mirror rebuild is
     /// deferred to the next `watch_messages` attach instead of paid per commit.
     mirror_dirty: AtomicBool,
@@ -861,6 +900,7 @@ impl ChatDocHandle {
             status: Some(MessageStatus::Complete),
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         })
     }
 
@@ -987,6 +1027,7 @@ impl DocHost {
                 seed_waiting: Mutex::new(HashSet::new()),
                 drain_waiting: Mutex::new(HashSet::new()),
                 uploads: OnceLock::new(),
+                message_index: OnceLock::new(),
                 connectivity: OnceLock::new(),
                 connectivity_started: AtomicBool::new(false),
                 transfers: watch::channel(Vec::new()).0,
@@ -1158,6 +1199,21 @@ impl DocHost {
         let _ = self.inner.uploads.set(uploads);
     }
 
+    /// Wire the message index (engine assembly): doc changes feed it live.
+    pub fn set_message_index(&self, index: crate::MessageIndex) {
+        let _ = self.inner.message_index.set(index);
+    }
+
+    pub fn message_index(&self) -> Option<&crate::MessageIndex> {
+        self.inner.message_index.get()
+    }
+
+    /// The snapshot store under the docs (tests reach it to build indexes).
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> Arc<DocsStore> {
+        self.inner.store.clone()
+    }
+
     /// Wire the peer-link cache (engine assembly, edge runtimes only) — the
     /// transport for queued attachment transfers to a remote host.
     pub fn set_links(&self, links: Arc<zeron_rpc::LinkCache>) {
@@ -1178,6 +1234,130 @@ impl DocHost {
                 host.drain_queue(&handle).await;
             });
         }
+    }
+
+    /// A usage limit lifted: thaw the chat's queue (what it held was held
+    /// for the limit, and a restart restores queues frozen) and drain it —
+    /// unless the user's last word on the chat was Stop, which keeps it
+    /// frozen. Opens the chat if it went cold; a no-op for chats this device
+    /// doesn't host.
+    pub fn release_queue(&self, chat_id: &str) {
+        if self.freeze_if_stopped(chat_id) {
+            return;
+        }
+        if let Ok(handle) = self.open(chat_id) {
+            self.thaw_and_drain(handle);
+        }
+    }
+
+    /// Freeze the chat's queue when the user's last word on it was Stop;
+    /// true when it did. Called before a usage limit lifts, so no drain in
+    /// between can send what the Stop held.
+    pub fn freeze_if_stopped(&self, chat_id: &str) -> bool {
+        let Ok(handle) = self.open(chat_id) else {
+            return false;
+        };
+        let stopped = explicitly_stopped(&handle);
+        if stopped {
+            handle.queue_paused.store(true, Ordering::Release);
+        }
+        stopped
+    }
+
+    /// A scheduled resume's continuation is queued and its marker cleared:
+    /// send it. Resuming is the user's own choice, made after any Stop, so
+    /// it thaws a frozen queue.
+    pub fn resume_queue(&self, chat_id: &str) {
+        if let Ok(handle) = self.open(chat_id) {
+            self.thaw_and_drain(handle);
+        }
+    }
+
+    fn thaw_and_drain(&self, handle: Arc<ChatDocHandle>) {
+        handle.queue_paused.store(false, Ordering::Release);
+        handle.queue_fail_paused.store(false, Ordering::Release);
+        let host = self.clone();
+        self.spawn_worker(async move {
+            host.drain_queue(&handle).await;
+        });
+    }
+
+    /// Rows waiting in a chat's queue (0 for a chat that can't be opened).
+    pub fn queue_len(&self, chat_id: &str) -> usize {
+        self.open(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc.read_queue().ok())
+            .map_or(0, |queue| queue.len())
+    }
+
+    /// The chat's usage-limit marker holds sends right now
+    /// (`ChatLimit::holds_sends`).
+    fn limit_holds(&self, chat_id: &str) -> bool {
+        self.workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .and_then(|chat| chat.limit)
+            .is_some_and(|limit| limit.holds_sends(chrono::Utc::now()))
+    }
+
+    /// A Stop cancels a scheduled usage-limit resume: the chat goes back to
+    /// asking instead of continuing on its own at the reset.
+    fn cancel_limit_resume(&self, chat_id: &str) {
+        let Some(workspace) = self.workspace() else {
+            return;
+        };
+        let asking = workspace.update_chat_limit(chat_id, |limit| {
+            (limit.recovery == zeron_proto::LimitRecovery::ResumeAtReset).then(|| {
+                zeron_proto::ChatLimit {
+                    recovery: zeron_proto::LimitRecovery::Ask,
+                    ..limit.clone()
+                }
+            })
+        });
+        if let Err(err) = asking {
+            tracing::warn!(chat = %chat_id, %err, "stop did not cancel the scheduled resume");
+        }
+    }
+
+    /// Durably put a usage-limit resume's continuation at the head of the
+    /// queue, ahead of the messages held while limited. `row_id` names the
+    /// limit it resumes; false when that continuation was queued before,
+    /// even if it has since been sent. Nothing drains: the marker still
+    /// holds the queue until the caller clears it and calls `resume_queue`.
+    pub fn queue_limit_resume(
+        &self,
+        chat_id: &str,
+        row_id: &str,
+        prompt: &str,
+    ) -> Result<bool, EngineError> {
+        let handle = self.open(chat_id)?;
+        let item = QueuedMessage {
+            id: row_id.to_string(),
+            text: prompt.to_string(),
+            attachments: Vec::new(),
+            hold_for_turn_end: false,
+            issued_by: self.inner.config.device_id.clone(),
+            issued_at: now_ms(),
+            edited_at: None,
+            delivery_gate: None,
+        };
+        let inserted = handle.doc.queue_limit_resume_once(&item)?;
+        if inserted {
+            handle.publish_queue();
+        }
+        self.persist_snapshot(&handle)?;
+        Ok(inserted)
+    }
+
+    /// Take an unsent continuation back out of the queue (a resume that will
+    /// no longer fire on its own). False when it was never queued or has gone.
+    pub fn withdraw_limit_resume(&self, chat_id: &str, row_id: &str) -> Result<bool, EngineError> {
+        let handle = self.open(chat_id)?;
+        if !handle.doc.withdraw_limit_resume(row_id)? {
+            return Ok(false);
+        }
+        handle.publish_queue();
+        self.persist_snapshot(&handle)?;
+        Ok(true)
     }
 
     /// Wire the workspace host (engine assembly) — the source of chat-ownership rows.
@@ -1599,6 +1779,7 @@ impl DocHost {
             held_sends: Mutex::new(HashMap::new()),
             stopped_by: Mutex::new(None),
             queue_paused: AtomicBool::new(recovered_queue_pending),
+            queue_fail_paused: AtomicBool::new(false),
             mirror_dirty: AtomicBool::new(true),
             last_access: AtomicI64::new(now_ms()),
             last_focus: AtomicU64::new(0),
@@ -2661,13 +2842,24 @@ impl DocHost {
     /// replacement, no checkpoint surgery, every device converges through
     /// the normal room flow. Idempotent: a doc with any message entry is
     /// never touched, and the salvage only runs on the hosting device.
+    ///
+    /// Cheap on a healthy history: emptiness is the messages list's length
+    /// (no entry is decoded), and a journal whose size and mtime match the
+    /// last boot that found its doc healthy is skipped without loading the
+    /// doc at all (see [`SalvageLedger`]); a doc can only lose its transcript
+    /// in a session that also wrote its journal. Failed salvages retry with
+    /// backoff, and the retry loop ends once nothing is pending.
     pub fn spawn_transcript_salvage(&self, journals_dir: std::path::PathBuf) {
         let host = self.clone();
         self.spawn_worker(async move {
             // Let boot settle (registry load, room joins) before sweeping.
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Some(ws) = host.workspace() else { return };
+            let ledger_path = journals_dir.with_file_name(SALVAGE_LEDGER_FILE);
+            let mut ledger: SalvageLedger = crate::device_settings::load(&ledger_path);
+            let before = ledger.clone();
             let chats: Vec<zeron_proto::Chat> = ws.watch_chats().borrow().clone();
+            let mut hosted = std::collections::HashSet::new();
             for chat in chats {
                 if chat.device_id != host.inner.config.device_id {
                     continue; // only the host owns its chats' history
@@ -2676,27 +2868,53 @@ impl DocHost {
                     continue; // still s2-mode: transcript lives in its room
                 }
                 let journal = journals_dir.join(format!("{}.jsonl", chat.id));
-                let journaled = std::fs::metadata(&journal)
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false);
-                if !journaled {
+                let Some(stamp) = std::fs::metadata(&journal)
+                    .ok()
+                    .filter(|meta| meta.len() > 0)
+                    .map(|meta| JournalStamp::of(&meta))
+                else {
                     continue; // never ran here — an empty doc is just new
+                };
+                hosted.insert(chat.id.clone());
+                if ledger.verified.get(&chat.id) == Some(&stamp) {
+                    continue; // healthy at this journal; nothing ran since
                 }
-                if let Err(err) = host.salvage_chat_transcript(&chat.id).await {
-                    let _ = host.inner.store.schedule_sync_job(&chat.id, "recovery");
-                    tracing::warn!(chat = %chat.id, error = %err, "transcript salvage failed");
+                match host.salvage_chat_transcript(&chat.id).await {
+                    Ok(true) => {
+                        ledger.verified.insert(chat.id.clone(), stamp);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        let _ = host.inner.store.schedule_sync_job(&chat.id, "recovery");
+                        tracing::warn!(chat = %chat.id, error = %err, "transcript salvage failed");
+                    }
                 }
             }
+            ledger.verified.retain(|chat, _| hosted.contains(chat));
+            if ledger != before
+                && let Err(err) = crate::device_settings::save(&ledger_path, &ledger)
+            {
+                tracing::debug!(%err, "transcript salvage ledger not saved");
+            }
+            // Only the sweep above queues recovery jobs (this boot's or an
+            // earlier one's): drain them, backing off between passes, and
+            // stop once none is left.
             let mut after = String::new();
+            let mut pass_delay = SALVAGE_RETRY;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tokio::time::sleep(SALVAGE_RETRY).await;
                 let jobs = host
                     .inner
                     .store
                     .pending_sync_jobs("recovery", &after, 1)
                     .unwrap_or_default();
                 let Some(chat) = jobs.into_iter().next() else {
+                    if after.is_empty() {
+                        return; // nothing pending at all
+                    }
                     after.clear();
+                    tokio::time::sleep(pass_delay).await;
+                    pass_delay = (pass_delay * 2).min(SALVAGE_RETRY_MAX);
                     continue;
                 };
                 after = chat.clone();
@@ -2718,7 +2936,8 @@ impl DocHost {
         });
     }
 
-    async fn salvage_chat_transcript(&self, chat_id: &str) -> Result<(), String> {
+    /// `Ok(true)`: the doc already had (or now has) its transcript.
+    async fn salvage_chat_transcript(&self, chat_id: &str) -> Result<bool, String> {
         // Inspection must not register a handle or start sync. A healthy
         // history used to open one room per journal during every boot.
         let stored = self
@@ -2740,12 +2959,8 @@ impl DocHost {
                 {
                     raw.import(&update).map_err(|e| e.to_string())?;
                 }
-                if !SessionDoc::from_doc(raw)
-                    .read_entries()
-                    .map_err(|e| e.to_string())?
-                    .is_empty()
-                {
-                    return Ok(());
+                if SessionDoc::from_doc(raw).has_message_entries() {
+                    return Ok(true);
                 }
             }
         }
@@ -2760,14 +2975,16 @@ impl DocHost {
                     .filter(|(_, _, epoch)| *epoch < crate::chat2_host::CHAT2_DOC_EPOCH)
                     .map(|(bytes, _, _)| bytes)
             });
-        let Some(bytes) = source else { return Ok(()) };
+        let Some(bytes) = source else {
+            return Ok(false);
+        };
         let raw = loro::LoroDoc::new();
         raw.import(&bytes).map_err(|e| e.to_string())?;
         let fat = SessionDoc::from_doc(raw);
         let rebuilt = zeron_doc::rebuild::rebuild_thin_doc(&fat).map_err(|e| e.to_string())?;
         let entries = rebuilt.doc.read_entries().map_err(|e| e.to_string())?;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let handle = self.open(chat_id).map_err(|e| e.to_string())?;
         if self.inner.config.edge.is_some() {
@@ -2788,7 +3005,7 @@ impl DocHost {
             .map_err(|e| e.to_string())?
             .is_empty()
         {
-            return Ok(()); // transcript present — nothing lost
+            return Ok(true); // transcript present — nothing lost
         }
         // Fat source: the M3 adopt's rollback copy on disk. (The other
         // source — the legacy s2 room — went away with the s2 client; any
@@ -2821,7 +3038,7 @@ impl DocHost {
         }
         tracing::info!(chat = %chat_id, entries = entries.len(),
             "transcript salvaged into chat2 lineage");
-        Ok(())
+        Ok(true)
     }
 
     /// chat2 host duties on the doc-quiesce tick (docs/chat2-sync.md C3):
@@ -3399,6 +3616,9 @@ impl DocHost {
         if let Err(err) = self.inner.store.delete_snapshot(chat_id) {
             tracing::warn!(chat = %chat_id, error = %err, "snapshot delete failed");
         }
+        if let Some(index) = self.inner.message_index.get() {
+            index.remove_chat(chat_id);
+        }
     }
 
     /// Composer path: append an immutable pending command entry (rule 1). Durable by
@@ -3514,6 +3734,69 @@ impl DocHost {
         self.unarchive_on_send(chat_id);
         self.nudge_remote_host(chat_id);
         Ok(id)
+    }
+
+    /// Queue one engine-generated child notification without treating it as a
+    /// user send (which would unarchive an archived parent). The receipt and
+    /// row are committed together in the parent doc.
+    pub async fn queue_delegation_notice(
+        &self,
+        chat_id: &str,
+        event_id: &str,
+        text: &str,
+    ) -> Result<bool, EngineError> {
+        let workspace = self
+            .workspace()
+            .ok_or_else(|| EngineError::Other("workspace host is not wired".into()))?;
+        let parent = workspace
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other(format!("no such parent chat: {chat_id}")))?;
+        if !workspace.chat_may_parent(&parent)? || parent.device_id != self.inner.config.device_id {
+            return Err(EngineError::Other(
+                "delegation notifications require a top-level parent hosted on this device".into(),
+            ));
+        }
+        if !self.is_host(chat_id) {
+            return Err(EngineError::Other(format!(
+                "device {} does not host parent chat {chat_id}",
+                self.inner.config.device_id
+            )));
+        }
+        let handle = self.open(chat_id)?;
+        let _drain = handle.drain_lock.lock().await;
+        let held = parent.archived
+            || explicitly_stopped(&handle)
+            || handle.queue_fail_paused.load(Ordering::Acquire);
+        handle.queue_paused.store(held, Ordering::Release);
+        let inserted = if handle.doc.has_delegation_receipt(event_id) {
+            false
+        } else {
+            handle.doc.push_delegation_notice_once(
+                event_id,
+                &QueuedMessage {
+                    id: event_id.to_string(),
+                    text: text.to_string(),
+                    attachments: Vec::new(),
+                    hold_for_turn_end: false,
+                    issued_by: self.inner.config.device_id.clone(),
+                    issued_at: now_ms(),
+                    edited_at: None,
+                    delivery_gate: None,
+                },
+            )?
+        };
+        if inserted {
+            handle.publish_queue();
+        }
+        if let Err(error) = self.persist_snapshot(&handle) {
+            handle.queue_paused.store(true, Ordering::Release);
+            return Err(error);
+        }
+        drop(_drain);
+        if !held {
+            self.drain_queue(&handle).await;
+        }
+        Ok(inserted)
     }
 
     /// Retype a queued message. Empty text deletes the row — emptying the box
@@ -3949,6 +4232,7 @@ impl DocHost {
             return Ok(false);
         };
         let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
+        handle.queue_fail_paused.store(false, Ordering::Release);
         handle.publish_queue();
         if let Err(err) = self
             .dispatch_queued(&handle, &item, QueueSend::Interrupt)
@@ -3956,6 +4240,7 @@ impl DocHost {
         {
             if was_paused {
                 handle.queue_paused.store(true, Ordering::Release);
+                handle.queue_fail_paused.store(true, Ordering::Release);
             }
             // Put it back rather than swallowing what the user typed — at the
             // head, because the user just said this one was the urgent one.
@@ -3969,7 +4254,9 @@ impl DocHost {
     /// Promote one held row without ever interrupting a turn. A live,
     /// steerable turn receives it as steering; if that turn has already ended,
     /// it starts normally as the next turn. Turn-boundary providers retain it
-    /// in their mailbox until ready. Attachment-bearing rows stay untouched.
+    /// in their mailbox until ready. A row's files go with it as the steer's
+    /// attachments (images as images); one whose files from another device
+    /// haven't landed yet stays queued, and the call says why.
     pub async fn steer_queued_now(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
@@ -3987,9 +4274,12 @@ impl DocHost {
         else {
             return Ok(false);
         };
-        if !candidate.attachments.is_empty() {
+        // Its files ride the steer, as images where they are. Ones still on
+        // their way from another device can't go yet (the drain waits for
+        // them; a steer says so).
+        if !self.missing_row_attachments(&candidate).is_empty() {
             return Err(EngineError::Other(
-                "messages with attachments cannot be steered mid-turn".into(),
+                "this message's images are still uploading".into(),
             ));
         }
         if candidate.delivery_gate.is_some() {
@@ -4010,6 +4300,7 @@ impl DocHost {
                 .doc
                 .insert_queued(handle.steer_slot(&item.id)?, &item)?;
             handle.queue_paused.store(false, Ordering::Release);
+            handle.queue_fail_paused.store(false, Ordering::Release);
             handle.publish_queue();
             return Ok(true);
         }
@@ -4017,6 +4308,7 @@ impl DocHost {
             return Ok(false);
         };
         let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
+        handle.queue_fail_paused.store(false, Ordering::Release);
         handle.publish_queue();
         // Always attempt the non-interrupting path first. If no turn exists,
         // `dispatch_queued` falls through to NextTurn; if a new turn appeared
@@ -4024,6 +4316,7 @@ impl DocHost {
         if let Err(err) = self.dispatch_queued(&handle, &item, QueueSend::Steer).await {
             if was_paused {
                 handle.queue_paused.store(true, Ordering::Release);
+                handle.queue_fail_paused.store(true, Ordering::Release);
             }
             let _ = handle.doc.insert_queued(0, &item);
             handle.publish_queue();
@@ -4094,6 +4387,11 @@ impl DocHost {
             if sessions.turn_in_flight(&handle.chat_id) {
                 return; // All queued messages wait, including rows from older clients.
             }
+            // A usage-limited chat holds its queue until the reset (and its
+            // scheduled continuation) instead of running into the limit.
+            if self.limit_holds(&handle.chat_id) {
+                return;
+            }
             // A row from another device names its images by `pending://` ref
             // while the bytes chase it over the peer link. Hold it (in order)
             // until they land — UploadCommit re-drains — rather than handing
@@ -4115,6 +4413,7 @@ impl DocHost {
             if let Err(err) = self.dispatch_queued(handle, &item, send).await {
                 tracing::warn!(chat = %handle.chat_id, error = %err, "queued send failed");
                 handle.queue_paused.store(true, Ordering::Release);
+                handle.queue_fail_paused.store(true, Ordering::Release);
                 let _ = handle.doc.insert_queued(0, &item);
                 handle.publish_queue();
                 return;
@@ -4210,6 +4509,11 @@ impl DocHost {
         if !sessions.turn_in_flight(&handle.chat_id)
             && !sessions.holds_background_work(&handle.chat_id)
         {
+            // Nothing runs, but rows still waiting (held for a usage limit)
+            // are what the Stop speaks to: they must not go out on their own.
+            if handle.doc.read_queue().is_ok_and(|queue| !queue.is_empty()) {
+                handle.queue_paused.store(true, Ordering::Release);
+            }
             return Ok(false);
         }
         handle.queue_paused.store(true, Ordering::Release);
@@ -4218,10 +4522,12 @@ impl DocHost {
             Ok(true) => Ok(true),
             Ok(false) => {
                 handle.queue_paused.store(false, Ordering::Release);
+                handle.queue_fail_paused.store(false, Ordering::Release);
                 Ok(false)
             }
             Err(err) => {
                 handle.queue_paused.store(false, Ordering::Release);
+                handle.queue_fail_paused.store(false, Ordering::Release);
                 Err(err)
             }
         }
@@ -4287,7 +4593,13 @@ impl DocHost {
         self.resolve_attachment_refs(&mut prompt, &mut attachments);
         if send == QueueSend::Steer {
             match sessions
-                .steer(chat_id, &prompt, Some(message_id.clone()))
+                .steer_now(
+                    chat_id,
+                    &prompt,
+                    attachments.clone(),
+                    Some(message_id.clone()),
+                    now_ms(),
+                )
                 .await?
             {
                 SteerOutcome::Accepted => return Ok(()),
@@ -4982,6 +5294,16 @@ impl DocHost {
             .unwrap_or(self.inner.config.default_harness)
     }
 
+    /// The provider instance a chat's config records for `harness` — `None`
+    /// (the default instance) for chats from before instances, or when the
+    /// request switched the chat to another harness.
+    pub(crate) fn instance_for(&self, chat_id: &str, harness: HarnessId) -> Option<String> {
+        self.workspace()
+            .and_then(|ws| ws.chat_config(chat_id))
+            .filter(|config| config.harness == harness)
+            .and_then(|config| config.instance)
+    }
+
     /// The harness a request dispatches on: the request's own pick when it
     /// carries one (rides the command plane, immune to registry-row races),
     /// else [`Self::harness_for`].
@@ -5418,6 +5740,19 @@ impl DocHost {
                         fresh_worktree.as_ref(),
                     );
                 }
+                // A sender that names no access mode (phones before
+                // 2026-10-27) runs in the chat's own, not in whatever its
+                // legacy sandbox/auto-approve pair reads as: that pair lags a
+                // mode picked on the desktop, and the phantom change replaced
+                // the live agent and killed its background work.
+                if request.access.is_none()
+                    && let Some(mode) = self
+                        .workspace()
+                        .and_then(|ws| ws.chat_config(chat_id))
+                        .and_then(|config| config.access_mode)
+                {
+                    request.set_access_mode(mode);
+                }
                 let harness = self.harness_for_request(chat_id, &request);
                 // A row with no config renders no harness glyph (and every
                 // later dispatch falls back to the engine default), so stamp
@@ -5428,6 +5763,7 @@ impl DocHost {
                     && ws.chat_config(chat_id).is_none()
                 {
                     let config = zeron_proto::ChatConfig {
+                        instance: None,
                         harness,
                         model: request.model.clone(),
                         reasoning: request.reasoning,
@@ -5451,6 +5787,22 @@ impl DocHost {
                     return Ok((
                         SessionCommandStatus::Applied,
                         Some("held until the turn ends".into()),
+                    ));
+                }
+                // Sent while the chat is usage-limited: it waits in the queue
+                // and goes out after the reset (behind the continuation).
+                if self.limit_holds(chat_id) {
+                    self.hold_until_turn_end(
+                        handle,
+                        message_id,
+                        &request.prompt,
+                        entry.issued_at,
+                        false,
+                        Some(&request),
+                    )?;
+                    return Ok((
+                        SessionCommandStatus::Applied,
+                        Some("held until the usage limit resets".into()),
                     ));
                 }
                 // Timestamp canonicalization: the user message lands in
@@ -5478,6 +5830,7 @@ impl DocHost {
                 // thaws a queue frozen by Cancel. Clear only after dispatch
                 // succeeds so a failed send cannot silently unfreeze it.
                 handle.queue_paused.store(false, Ordering::Release);
+                handle.queue_fail_paused.store(false, Ordering::Release);
                 Ok((SessionCommandStatus::Applied, None))
             }
             SessionCommandPayload::Steer { prompt, message_id } => {
@@ -5491,6 +5844,7 @@ impl DocHost {
                 .await
             }
             SessionCommandPayload::Interrupt {} => {
+                self.cancel_limit_resume(chat_id);
                 self.await_earlier_prompts(sessions, handle, &entry.id)
                     .await;
                 *lock(&handle.stopped_by) = Some(entry.id.clone());
@@ -5624,6 +5978,7 @@ impl DocHost {
         }
         // Sending is the deliberate action that thaws a queue frozen by Cancel.
         handle.queue_paused.store(false, Ordering::Release);
+        handle.queue_fail_paused.store(false, Ordering::Release);
         handle.publish_queue();
         Ok(())
     }
@@ -5665,6 +6020,19 @@ impl DocHost {
                 Some("held until the turn ends".into()),
             ));
         }
+        // No live turn to steer into a usage-limited chat: the message would
+        // start one against the limit, so it waits like a send does.
+        if !prompt.trim().is_empty()
+            && !sessions.turn_in_flight(chat_id)
+            && self.limit_holds(chat_id)
+        {
+            let id = message_id.unwrap_or_else(new_id);
+            self.hold_until_turn_end(handle, &id, &prompt, issued_at, false, None)?;
+            return Ok((
+                SessionCommandStatus::Applied,
+                Some("held until the usage limit resets".into()),
+            ));
+        }
         // The transcript shows the send while mailbox backpressure holds it.
         // A pending agent update instead holds it in the queue below, where a
         // transcript copy would duplicate it until the update finishes.
@@ -5675,12 +6043,15 @@ impl DocHost {
         {
             tracing::warn!(chat = %chat_id, error = %err, "canonical user-message write failed");
         }
+        // A steer is read at once: while a command runs, its turn stops in
+        // place first (the runtime and its background work stay).
         match sessions
-            .steer_at(chat_id, &prompt, message_id.clone(), issued_at)
+            .steer_now(chat_id, &prompt, Vec::new(), message_id.clone(), issued_at)
             .await?
         {
             SteerOutcome::Accepted => {
                 handle.queue_paused.store(false, Ordering::Release);
+                handle.queue_fail_paused.store(false, Ordering::Release);
                 Ok((SessionCommandStatus::Applied, None))
             }
             SteerOutcome::NotSteerable => {
@@ -5705,6 +6076,7 @@ impl DocHost {
                 self.dispatch_with_source_context(sessions, chat_id, harness, request, message_id)
                     .await?;
                 handle.queue_paused.store(false, Ordering::Release);
+                handle.queue_fail_paused.store(false, Ordering::Release);
                 Ok((
                     SessionCommandStatus::Applied,
                     Some("queued as new turn".into()),
@@ -5750,9 +6122,27 @@ impl DocHost {
         sessions: &SessionsEngine,
         chat_id: &str,
         harness: HarnessId,
-        request: zeron_proto::RunRequest,
+        mut request: zeron_proto::RunRequest,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
+        if request.instance.is_none() {
+            request.instance = self.instance_for(chat_id, harness);
+        }
+        self.recreate_missing_worktree(chat_id, &request.cwd)
+            .await?;
+        if let Some(environments) = self.worktree_environments()
+            && !request.cwd.is_empty()
+        {
+            let cwd = std::path::Path::new(&request.cwd);
+            if environments.is_sleeping(cwd)
+                && let Err(err) = environments.wake(cwd, 120, 32)
+            {
+                tracing::warn!(chat = %chat_id, error = %err, "waking the chat's worktree failed");
+            }
+            for (name, value) in environments.environment_for(cwd) {
+                request.env.entry(name).or_insert(value);
+            }
+        }
         if let Some(workspace) = self.workspace()
             && let Some(context) = self.capture_source_context(&request.cwd).await
             && let Err(err) = workspace.set_chat_source_context(chat_id, &context)
@@ -5762,6 +6152,55 @@ impl DocHost {
         sessions
             .dispatch(chat_id, harness, request, message_id)
             .await
+    }
+
+    /// A chat whose worktree folder was deleted outside Godspeed gets it
+    /// back on its branch before the harness starts there; otherwise the
+    /// spawn fails in a folder that no longer exists.
+    async fn recreate_missing_worktree(&self, chat_id: &str, cwd: &str) -> Result<(), EngineError> {
+        if cwd.is_empty() || zeron_proto::projectless::is_scratch_cwd(cwd) {
+            return Ok(());
+        }
+        let (Some(repos), Ok(cwd)) = (self.inner.repos.get(), crate::repos::expand_home(cwd))
+        else {
+            return Ok(());
+        };
+        let cwd = Path::new(&cwd);
+        if tokio::fs::try_exists(cwd).await.unwrap_or(true) {
+            return Ok(());
+        }
+        let record = repos.worktree_records().containing(cwd);
+        let project = self
+            .workspace()
+            .and_then(|ws| {
+                let space_id = ws.chat(chat_id).ok()??.space_id?;
+                ws.space(&space_id).ok()?
+            })
+            .and_then(|space| crate::repos::expand_home(&space.path).ok());
+        let mut repo_paths: Vec<String> = record.iter().map(|r| r.repo_path.clone()).collect();
+        repo_paths.extend(project.filter(|path| !repo_paths.contains(path)));
+        let recorded = record
+            .as_ref()
+            .map(|r| (Path::new(&r.path), r.branch.as_str()));
+        for repo_path in &repo_paths {
+            match repos
+                .recreate_missing_worktree(Path::new(repo_path), cwd, recorded)
+                .await
+            {
+                Ok(Some(root)) => {
+                    tracing::info!(chat = %chat_id, path = %root.display(), "recreated the chat's deleted worktree");
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(EngineError::Other(format!(
+                        "This chat's worktree at {} was deleted and couldn't be recreated: {err}",
+                        cwd.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn materialize_worktree(
@@ -5784,9 +6223,19 @@ impl DocHost {
             .repos
             .get()
             .ok_or_else(|| EngineError::Other("repos engine not wired".into()))?;
-        let worktree = repos
-            .create_worktree(std::path::Path::new(&spec.repo_path), &spec.base)
-            .await?;
+        let repo_path = std::path::Path::new(&spec.repo_path);
+        let worktree = match self.worktree_environments() {
+            Some(environments) => {
+                let scope = spec
+                    .space_id
+                    .as_deref()
+                    .and_then(|space_id| self.project_scope(space_id, &spec.repo_path).ok());
+                environments
+                    .create_worktree(repo_path, &spec.base, scope.as_ref())
+                    .await?
+            }
+            None => repos.create_worktree(repo_path, &spec.base).await?,
+        };
         tracing::info!(
             chat = %chat_id,
             path = %worktree.path,
@@ -5803,18 +6252,12 @@ impl DocHost {
         spec: &zeron_proto::WorktreeSpec,
         fresh_worktree: Option<&zeron_proto::Worktree>,
     ) {
-        let Some((project_actions, terminals)) = self.inner.project_action_runtime.get() else {
+        let Some((project_actions, _)) = self.inner.project_action_runtime.get() else {
             return;
         };
         let outcome = match (spec.space_id.as_deref(), fresh_worktree) {
             (Some(space_id), Some(worktree)) => self
-                .resolve_and_launch_worktree_setup(
-                    project_actions,
-                    terminals,
-                    space_id,
-                    spec,
-                    worktree,
-                )
+                .resolve_and_launch_worktree_setup(space_id, spec, worktree)
                 .unwrap_or_else(|err| ProjectActionSetupHandoff {
                     setup_action: None,
                     setup_error: Some(err.to_string()),
@@ -5829,12 +6272,36 @@ impl DocHost {
 
     fn resolve_and_launch_worktree_setup(
         &self,
-        project_actions: &ProjectActionsStore,
-        terminals: &Terminals,
         space_id: &str,
         spec: &zeron_proto::WorktreeSpec,
         worktree: &zeron_proto::Worktree,
     ) -> Result<ProjectActionSetupHandoff, EngineError> {
+        let scope = self.project_scope(space_id, &spec.repo_path)?;
+        let environments = self
+            .worktree_environments()
+            .ok_or_else(|| EngineError::Other("project actions not wired".into()))?;
+        let setup_action = environments.launch_setup(&scope, worktree, 120, 32)?;
+        Ok(ProjectActionSetupHandoff {
+            setup_action,
+            setup_error: None,
+        })
+    }
+
+    fn worktree_environments(&self) -> Option<WorktreeEnvironments> {
+        let repos = self.inner.repos.get()?;
+        let (project_actions, terminals) = self.inner.project_action_runtime.get()?;
+        Some(WorktreeEnvironments::new(
+            repos.clone(),
+            terminals.clone(),
+            project_actions.clone(),
+        ))
+    }
+
+    /// The local project `space_id`, checked to be the repository at
+    /// `repo_path`. The store keys configuration by the original Space path,
+    /// which may be a symlink; the canonical root is for validation and
+    /// execution only.
+    fn project_scope(&self, space_id: &str, repo_path: &str) -> Result<ProjectScope, EngineError> {
         let workspace = self
             .workspace()
             .ok_or_else(|| EngineError::Other("workspace host not wired".into()))?;
@@ -5846,31 +6313,16 @@ impl DocHost {
                 "Project belongs to another device".into(),
             ));
         }
-        let project_root = std::fs::canonicalize(&space.path)?;
-        let requested_root = std::fs::canonicalize(&spec.repo_path)?;
-        if project_root != requested_root {
+        let root = std::fs::canonicalize(&space.path)?;
+        if root != std::fs::canonicalize(repo_path)? {
             return Err(EngineError::Other(
                 "Project path does not match worktree repository".into(),
             ));
         }
-        // The store keys configuration by the original Space path, which may
-        // be a symlink. Keep canonical paths for validation and execution only.
-        let setup_action = project_actions
-            .setup_action(space_id, std::path::Path::new(&space.path))?
-            .map(|action| {
-                launch_project_setup_action(
-                    terminals,
-                    &action,
-                    &project_root,
-                    std::path::Path::new(&worktree.path),
-                    120,
-                    32,
-                )
-            })
-            .transpose()?;
-        Ok(ProjectActionSetupHandoff {
-            setup_action,
-            setup_error: None,
+        Ok(ProjectScope {
+            space_id: space.id,
+            space_path: space.path.into(),
+            root,
         })
     }
 
@@ -5895,6 +6347,7 @@ impl DocHost {
         let config = chat.config;
         let access = config.as_ref().map(|c| c.effective_access_mode());
         let mut request = zeron_proto::RunRequest {
+            instance: None,
             mcp: None,
             prompt: prompt.to_string(),
             harness: config.as_ref().map(|c| c.harness),
@@ -5914,6 +6367,7 @@ impl DocHost {
             resume: None,
             worktree: None,
             access: None,
+            env: Default::default(),
         };
         if let Some(mode) = access {
             request.set_access_mode(mode);
@@ -5938,7 +6392,9 @@ impl DocHost {
             }
         }
         if let Some(persistence) = &handle.persistence {
-            persistence.flush_sync();
+            if let Err(error) = persistence.flush_sync() {
+                tracing::warn!(chat = %handle.chat_id, %error, "chat snapshot flush failed");
+            }
             return;
         }
         match handle.doc.export_snapshot() {
@@ -5952,6 +6408,30 @@ impl DocHost {
                 tracing::warn!(chat = %handle.chat_id, error = %err, "snapshot export failed");
             }
         }
+    }
+
+    fn persist_snapshot(&self, handle: &ChatDocHandle) -> Result<(), EngineError> {
+        if handle.retired.load(Ordering::Relaxed)
+            && matches!(
+                self.inner.store.load_snapshot_with_cursor(&handle.chat_id),
+                Ok(Some((_, _, epoch))) if epoch >= crate::chat2_host::CHAT2_DOC_EPOCH
+            )
+        {
+            return Err(EngineError::Other(
+                "cannot persist an engine notice to a retired chat document".into(),
+            ));
+        }
+        if let Some(persistence) = &handle.persistence {
+            persistence.dirty(true);
+            persistence.flush_sync().map_err(|error| {
+                EngineError::Other(format!("engine notice persistence: {error}"))
+            })?;
+            return Ok(());
+        }
+        let bytes = handle.doc.export_snapshot()?;
+        self.inner.store.save_snapshot(&handle.chat_id, &bytes)?;
+        handle.snapshot_bytes.store(bytes.len(), Ordering::Relaxed);
+        Ok(())
     }
 
     /// A fork must be durable before publishing its discoverable registry row.
@@ -5979,6 +6459,83 @@ impl DocHost {
             lock(&handle.chat2).take();
             // Retain the durable subscription through agent shutdown cleanup.
         }
+    }
+}
+
+fn explicitly_stopped(handle: &ChatDocHandle) -> bool {
+    handle
+        .doc
+        .read_commands()
+        .is_ok_and(|commands| command_log_explicitly_stopped(&commands))
+}
+
+fn command_log_explicitly_stopped(commands: &[SessionCommandEntry]) -> bool {
+    commands
+        .iter()
+        .rev()
+        .find(|command| {
+            matches!(
+                command.status,
+                SessionCommandStatus::Applied | SessionCommandStatus::Pending
+            ) && matches!(
+                command.payload,
+                SessionCommandPayload::Run { .. }
+                    | SessionCommandPayload::Steer { .. }
+                    | SessionCommandPayload::Interrupt {}
+            )
+        })
+        .is_some_and(|command| matches!(command.payload, SessionCommandPayload::Interrupt {}))
+}
+
+#[cfg(test)]
+mod delegation_stop_tests {
+    use super::*;
+
+    fn command(
+        id: &str,
+        payload: SessionCommandPayload,
+        status: SessionCommandStatus,
+    ) -> SessionCommandEntry {
+        SessionCommandEntry {
+            id: id.into(),
+            payload,
+            issued_by: "device-a".into(),
+            issued_at: 1,
+            based_on: None,
+            expires_at: None,
+            status,
+            resolution: None,
+        }
+    }
+
+    #[test]
+    fn stop_is_held_until_a_later_run_or_steer() {
+        let stopped = command(
+            "stop",
+            SessionCommandPayload::Interrupt {},
+            SessionCommandStatus::Applied,
+        );
+        assert!(command_log_explicitly_stopped(std::slice::from_ref(
+            &stopped
+        )));
+        let resumed = command(
+            "resume",
+            SessionCommandPayload::Steer {
+                prompt: "continue".into(),
+                message_id: None,
+            },
+            SessionCommandStatus::Pending,
+        );
+        assert!(!command_log_explicitly_stopped(&[stopped.clone(), resumed]));
+        let rejected = command(
+            "rejected",
+            SessionCommandPayload::Steer {
+                prompt: "ignore".into(),
+                message_id: None,
+            },
+            SessionCommandStatus::Rejected,
+        );
+        assert!(command_log_explicitly_stopped(&[stopped, rejected]));
     }
 }
 
@@ -6102,6 +6659,7 @@ mod transfer_progress_tests {
                     status: None,
                     continuation_of: None,
                     duration_ms: None,
+                    turn_stats: None,
                 })
                 .unwrap();
         }
@@ -6450,6 +7008,10 @@ async fn chat_task(host: DocHost, weak: Weak<ChatDocHandle>, mut changed_rx: wat
                     break; // doc handle (and its change sender) is gone
                 }
                 let Some(handle) = weak.upgrade() else { break };
+                // The index debounces on its own thread; noting is a map insert.
+                if let Some(index) = host.inner.message_index.get() {
+                    index.note_changed(&handle.chat_id, &handle.doc);
+                }
                 let publishing = handle.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     publishing.publish_messages_if_watched();
@@ -6690,12 +7252,89 @@ mod publication_eviction_tests {
             store
                 .save_snapshot_with_cursor(&id, &doc.export_snapshot().unwrap(), 0, 2)
                 .unwrap();
-            host.salvage_chat_transcript(&id).await.unwrap();
+            assert!(host.salvage_chat_transcript(&id).await.unwrap(), "healthy");
         }
-        host.salvage_chat_transcript("no-recovery-source")
-            .await
-            .unwrap();
+        assert!(
+            !host
+                .salvage_chat_transcript("no-recovery-source")
+                .await
+                .unwrap()
+        );
         assert!(lock(&host.inner.handles).is_empty());
+        host.shutdown_workers().await;
+    }
+
+    /// The boot sweep records every healthy journaled chat, so the next boot
+    /// skips them until their journal changes; a chat it could not verify is
+    /// left out and looked at again.
+    #[tokio::test(start_paused = true)]
+    async fn salvage_sweep_remembers_healthy_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: None,
+            },
+        );
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "Host".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: true,
+            },
+        )
+        .unwrap();
+        let journals = dir.path().join("journals");
+        std::fs::create_dir_all(&journals).unwrap();
+        for (id, healthy) in [("healthy", true), ("blank", false)] {
+            workspace
+                .create_chat(id, None, Some("host"), None, None)
+                .unwrap();
+            let mut row = workspace.chat(id).unwrap().unwrap();
+            row.room_gen = Some(2);
+            workspace.import_chat_row(&row).unwrap();
+            let doc = SessionDoc::init(id).unwrap();
+            if healthy {
+                let entry: SessionMessageEntry = serde_json::from_value(serde_json::json!({
+                    "id": "message", "role": "user", "parts": [], "createdAt": 1, "deviceId": "host"
+                }))
+                .unwrap();
+                doc.push_message(&entry).unwrap();
+            }
+            store
+                .save_snapshot_with_cursor(id, &doc.export_snapshot().unwrap(), 0, 2)
+                .unwrap();
+            std::fs::write(journals.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        }
+        host.set_workspace(workspace);
+        host.spawn_transcript_salvage(journals.clone());
+        let ledger_path = journals.with_file_name(SALVAGE_LEDGER_FILE);
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !ledger_path.exists() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the sweep saves its ledger");
+        let ledger: SalvageLedger = crate::device_settings::load(&ledger_path);
+        let stamp = JournalStamp::of(&std::fs::metadata(journals.join("healthy.jsonl")).unwrap());
+        assert_eq!(ledger.verified.get("healthy"), Some(&stamp));
+        assert!(
+            !ledger.verified.contains_key("blank"),
+            "unverified: checked again"
+        );
+        // A journal that grew no longer matches its stamp.
+        std::fs::write(journals.join("healthy.jsonl"), "{}\n{}\n").unwrap();
+        let grown = JournalStamp::of(&std::fs::metadata(journals.join("healthy.jsonl")).unwrap());
+        assert_ne!(grown, stamp);
         host.shutdown_workers().await;
     }
 

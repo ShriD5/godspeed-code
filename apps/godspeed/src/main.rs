@@ -34,7 +34,16 @@ enum Command {
     /// Run the engine without a UI (local-only unless a saved session enables sync).
     Headless,
     /// Sign in and enable sync on the next engine start.
-    Login,
+    Login {
+        /// Machine-driven sign-in ("Run on a server"): print the sign-in URL as
+        /// `godspeed-login: url <url>`, read the pasted code from stdin (no
+        /// terminal needed) and report `godspeed-login: …` lines.
+        #[arg(long)]
+        stdin_code: bool,
+        /// Workspace (organization id) to select after signing in.
+        #[arg(long, value_name = "ORG_ID")]
+        org: Option<String>,
+    },
     /// Remove the saved session and return to local-only on the next start.
     Logout,
     /// Show workspace mode, optional auth, and engine status.
@@ -91,10 +100,13 @@ enum DaemonCommand {
     Status,
 }
 
-/// Godspeed has no hosted edge yet, so sync is self-host only: set
-/// `GODSPEED_EDGE_URL` to your own deployment of `edge/`. The `.invalid`
-/// placeholder (RFC 2606) can never resolve, so nothing reaches Zeron's edge.
-const DEFAULT_EDGE_URL: &str = "https://edge.godspeed.invalid";
+/// Production edge (Cloudflare Worker + Durable Objects on workers.dev).
+/// `GODSPEED_EDGE_URL` overrides (local dev / self-hosting).
+const DEFAULT_EDGE_URL: &str = "https://godspeed-edge.shrid5.workers.dev";
+
+/// Production WorkOS AuthKit client id: public (it appears in every authorize
+/// URL). `GODSPEED_WORKOS_CLIENT_ID` overrides; an empty value turns sign-in off.
+const DEFAULT_WORKOS_CLIENT_ID: &str = "client_01M52B7VJ0PRXA4Y63HQKYYRA8";
 
 fn edge_url_from_env() -> String {
     std::env::var("GODSPEED_EDGE_URL")
@@ -103,12 +115,15 @@ fn edge_url_from_env() -> String {
         .unwrap_or_else(|| DEFAULT_EDGE_URL.into())
 }
 
-/// WorkOS client id resolution: sign-in is off unless `GODSPEED_WORKOS_CLIENT_ID`
-/// names a WorkOS client for a self-hosted edge. An empty value also means off.
-fn workos_client_id_from_env(_edge_token: &Option<String>) -> Option<String> {
-    std::env::var("GODSPEED_WORKOS_CLIENT_ID")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+/// WorkOS client id resolution: an explicit env value wins (empty = off); a
+/// `GODSPEED_EDGE_TOKEN` dev bearer keeps dev mode; otherwise the production client.
+fn workos_client_id_from_env(edge_token: &Option<String>) -> Option<String> {
+    match std::env::var("GODSPEED_WORKOS_CLIENT_ID") {
+        Ok(v) if v.trim().is_empty() => None,
+        Ok(v) => Some(v),
+        Err(_) if edge_token.is_some() => None,
+        Err(_) => Some(DEFAULT_WORKOS_CLIENT_ID.into()),
+    }
 }
 
 /// mimalloc, macOS only: libmalloc never returns the streaming churn's
@@ -243,9 +258,13 @@ fn main() -> anyhow::Result<()> {
                 engine.run().await
             })
         }
-        Some(Command::Login) => {
+        Some(Command::Login { stdin_code, org }) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(auth_cli::login(engine_config_from_env()))
+            if stdin_code {
+                runtime.block_on(auth_cli::login_stdin_code(engine_config_from_env(), org))
+            } else {
+                runtime.block_on(auth_cli::login(engine_config_from_env(), org))
+            }
         }
         Some(Command::Logout) => {
             let runtime = tokio::runtime::Runtime::new()?;
@@ -293,7 +312,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Command::Update { check }) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(update_cli::update(&edge_url_from_env(), check))
+            runtime.block_on(update_cli::update(zeron_update::DEFAULT_FEED_URL, check))
         }
         Some(Command::Daemon { command }) => match command {
             DaemonCommand::Install => daemon::install(&engine_config_from_env().data_dir),
@@ -398,7 +417,9 @@ async fn sync_cli(ipc_port: u16) -> anyhow::Result<()> {
     let client = zeron_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
         .await
         .map_err(|e| {
-            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is godspeed running?")
+            anyhow::anyhow!(
+                "no engine listening on 127.0.0.1:{ipc_port} ({e}) — is godspeed running?"
+            )
         })?;
     let status = client
         .call(zeron_rpc::methods::SYNC_STATUS, serde_json::json!({}))

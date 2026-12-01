@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
-use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
+use crate::parts::{MessagePart, MessageStatus, SubagentStatus, ToolDiffStat};
+use crate::turn_stats::TurnStats;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DocError {
@@ -59,6 +60,11 @@ pub struct SessionMessageEntry {
     /// the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
+    /// What the turn cost and touched ([`TurnStats`]), stamped by the host
+    /// on the turn's last assistant entry once it ends. Additive: absent on
+    /// older docs, user rows, and segments a turn continued past.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_stats: Option<TurnStats>,
 }
 
 /// The doc-resident flat part map (`DocMessagePart` in TS). Distinct from the app-layer
@@ -126,6 +132,15 @@ struct DocPartJson {
     /// One-line live tail of the subagent's output (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subagent_tail: Option<String>,
+    /// Idle compaction (`kind: "compaction"`, additive): the summary the
+    /// agent kept and the context size around it. Its label rides `text`, so
+    /// builds that predate the kind show the label as prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_tokens: Option<u64>,
 }
 
 /// App parts → doc part json (mirror of `toDocParts`).
@@ -232,6 +247,22 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             source_title: Some(source_title.clone()),
             ..Default::default()
         },
+        MessagePart::Compaction {
+            id,
+            summary,
+            pre_tokens,
+            post_tokens,
+            error,
+        } => DocPartJson {
+            id: id.clone(),
+            kind: "compaction".into(),
+            text: Some(crate::compaction_label(error.as_deref())),
+            summary: summary.clone(),
+            pre_tokens: *pre_tokens,
+            post_tokens: *post_tokens,
+            message: error.clone(),
+            ..Default::default()
+        },
     })
 }
 
@@ -297,6 +328,13 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
             id: p.id,
             source_chat_id: p.source_chat_id.unwrap_or_default(),
             source_title: p.source_title.unwrap_or_default(),
+        },
+        "compaction" => MessagePart::Compaction {
+            id: p.id,
+            summary: p.summary,
+            pre_tokens: p.pre_tokens,
+            post_tokens: p.post_tokens,
+            error: p.message,
         },
         _ => MessagePart::Text {
             id: p.id,
@@ -413,6 +451,47 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// A chat continued on another account through the provider's own fork:
+    /// the SOURCE's session id, which its first run forks rather than resumes
+    /// (only while the chat still points at it).
+    pub fn native_fork_session(&self) -> Option<String> {
+        self.meta_string("nativeForkSession")
+    }
+
+    pub fn set_native_fork_session(&self, session_id: &str) -> Result<(), DocError> {
+        self.doc
+            .get_map("meta")
+            .insert("nativeForkSession", session_id)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// A chat continued on another account without a native fork: the
+    /// compact summary of its source that leads every fresh provider
+    /// session's first prompt.
+    pub fn carried_context(&self) -> Option<String> {
+        self.meta_string("carriedContext")
+    }
+
+    pub fn set_carried_context(&self, brief: &str) -> Result<(), DocError> {
+        self.doc.get_map("meta").insert("carriedContext", brief)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn clear_carried_context(&self) -> Result<(), DocError> {
+        self.doc.get_map("meta").delete("carriedContext")?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    fn meta_string(&self, key: &str) -> Option<String> {
+        match self.doc.get_map("meta").get(key) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+
     pub fn chat_id(&self) -> Option<String> {
         match self.doc.get_map("meta").get("chatId") {
             Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
@@ -432,6 +511,44 @@ impl SessionDoc {
         }
         self.doc.commit();
         Ok(())
+    }
+
+    /// [`Self::push_message`], but directly before the entry `before_id`
+    /// when it exists (appended otherwise).
+    pub fn push_message_before(
+        &self,
+        entry: &SessionMessageEntry,
+        before_id: &str,
+    ) -> Result<(), DocError> {
+        let messages = self.doc.get_list("messages");
+        let at = (0..messages.len()).find(|&i| {
+            matches!(
+                messages.get(i),
+                Some(loro::ValueOrContainer::Container(loro::Container::Map(map)))
+                    if matches!(
+                        map.get("id"),
+                        Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == before_id
+                    )
+            )
+        });
+        let Some(at) = at else {
+            return self.push_message(entry);
+        };
+        let map = messages.insert_container(at, LoroMap::new())?;
+        write_entry_scalar_fields(&map, entry)?;
+        let parts = map.insert_container("parts", LoroList::new())?;
+        for part in &entry.parts {
+            push_part(&parts, part)?;
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Whether the transcript has any message entry, without materializing
+    /// one: the list's length, not its contents. A torn entry counts — it is
+    /// still history that must never be overwritten.
+    pub fn has_message_entries(&self) -> bool {
+        !self.doc.get_list("messages").is_empty()
     }
 
     /// Read all entries (continuations NOT joined — see `join_continuation_entries`).
@@ -512,6 +629,56 @@ impl SessionDoc {
             first.id = root;
         }
         Ok(join_continuation_entries(entries))
+    }
+
+    /// The turn in flight, cheaply: `None` unless the last entry is still
+    /// streaming, else the trailing entries back to (and including) the
+    /// user message that started it, continuations joined. Decodes only
+    /// those entries, never the whole transcript (search indexes a live
+    /// reply from this while it streams, and the full transcript once the
+    /// turn ends). Bounded at `max_entries` from the end.
+    pub fn read_streaming_tail(
+        &self,
+        max_entries: usize,
+    ) -> Result<Option<Vec<SessionMessageEntry>>, DocError> {
+        use loro::{Container, ValueOrContainer};
+        let messages = self.doc.get_list("messages");
+        let len = messages.len();
+        let streaming = len > 0
+            && matches!(
+                messages.get(len - 1),
+                Some(ValueOrContainer::Container(Container::Map(map)))
+                    if matches!(
+                        map.get("status"),
+                        Some(ValueOrContainer::Value(LoroValue::String(s)))
+                            if s.as_str() == status_str(MessageStatus::Streaming)
+                    )
+            );
+        if !streaming {
+            return Ok(None);
+        }
+        let mut entries = Vec::new();
+        for index in (len.saturating_sub(max_entries)..len).rev() {
+            let Some(ValueOrContainer::Container(Container::Map(map))) = messages.get(index) else {
+                continue;
+            };
+            let Ok(entry) = entry_from_json(map.get_deep_value().to_json_value()) else {
+                continue;
+            };
+            let user = entry.role == MessageRole::User;
+            entries.push(entry);
+            if user {
+                break;
+            }
+        }
+        entries.reverse();
+        // A turn whose first segment is outside the window keeps its root id.
+        if let Some(first) = entries.first_mut()
+            && let Some(root) = first.continuation_of.take()
+        {
+            first.id = root;
+        }
+        Ok(Some(join_continuation_entries(entries)))
     }
 
     /// Read the commands ledger.
@@ -637,6 +804,56 @@ impl SessionDoc {
         Ok(false)
     }
 
+    /// Stamp a finished turn's [`TurnStats`] on its entry. Returns `false`
+    /// when no entry with that id exists.
+    pub fn set_turn_stats(&self, message_id: &str, stats: &TurnStats) -> Result<bool, DocError> {
+        let Some(map) = self.message_map(message_id) else {
+            return Ok(false);
+        };
+        map.insert("turnStats", serde_json::to_string(stats)?)?;
+        self.doc.commit();
+        Ok(true)
+    }
+
+    /// Add the turn's changed files to its stamped stats (the checkout diff
+    /// lands after the rest; see [`TurnStats::files`]). Returns `false` when
+    /// no entry with that id exists.
+    pub fn set_turn_files(
+        &self,
+        message_id: &str,
+        files: Vec<ToolDiffStat>,
+    ) -> Result<bool, DocError> {
+        let Some(map) = self.message_map(message_id) else {
+            return Ok(false);
+        };
+        let mut stats = match map.get("turnStats") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(raw))) => {
+                TurnStats::parse(&raw).unwrap_or_default()
+            }
+            _ => TurnStats::default(),
+        };
+        stats.files = Some(files);
+        map.insert("turnStats", serde_json::to_string(&stats)?)?;
+        self.doc.commit();
+        Ok(true)
+    }
+
+    fn message_map(&self, message_id: &str) -> Option<LoroMap> {
+        let messages = self.doc.get_list("messages");
+        // Newest first: stats land on the turn that just ended.
+        (0..messages.len()).rev().find_map(|i| match messages.get(i) {
+            Some(loro::ValueOrContainer::Container(loro::Container::Map(map)))
+                if matches!(
+                    map.get("id"),
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == message_id
+                ) =>
+            {
+                Some(map)
+            }
+            _ => None,
+        })
+    }
+
     /// Append an error part to an existing entry (crash recovery: the aborted
     /// entry must SAY why it ended — "Run interrupted by engine restart…" —
     /// not just truncate silently). Returns `false` when no entry matches.
@@ -744,6 +961,36 @@ impl SessionDoc {
         status: Option<&str>,
         tail: Option<&str>,
     ) -> Result<bool, DocError> {
+        // Genus gate: subagent lifecycle only ever lands on a SPAWN call.
+        // Mis-keyed tagged traffic (a driver bug — claude's background shells
+        // settled through the subagent subtype, 2026-08-20) must not decorate
+        // an ordinary chip with a ref to a doc it never had.
+        let Some(part) = self.newest_tool_part(part_id).filter(is_spawn_part) else {
+            return Ok(false);
+        };
+        if let Some(r) = subagent_ref {
+            part.insert("subagentRef", r)?;
+        }
+        if let Some(s) = status {
+            part.insert("subagentStatus", s)?;
+        }
+        if let Some(t) = tail {
+            part.insert("subagentTail", t)?;
+        }
+        self.doc.commit();
+        Ok(true)
+    }
+
+    /// Whether `part_id` is one of this doc's subagent SPAWN chips, the only
+    /// part a subagent doc may hang off (same lookup and gate as
+    /// [`Self::update_subagent_chip`]).
+    pub fn has_subagent_spawn(&self, part_id: &str) -> bool {
+        self.newest_tool_part(part_id)
+            .is_some_and(|part| is_spawn_part(&part))
+    }
+
+    /// The tool part with this id, searched from the NEWEST entry back.
+    fn newest_tool_part(&self, part_id: &str) -> Option<LoroMap> {
         let messages = self.doc.get_list("messages");
         for i in (0..messages.len()).rev() {
             let Some(loro::ValueOrContainer::Container(loro::Container::Map(entry))) =
@@ -771,37 +1018,11 @@ impl SessionDoc {
                     Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == part_id
                 );
                 if is_tool && id_matches {
-                    // Genus gate: subagent lifecycle only ever lands on a
-                    // SPAWN call. Mis-keyed tagged traffic (a driver bug —
-                    // claude's background shells settled through the
-                    // subagent subtype, 2026-08-20) must not decorate an
-                    // ordinary chip with a ref to a doc it never had.
-                    let is_spawn = part
-                        .get("call")
-                        .and_then(|v| match v {
-                            loro::ValueOrContainer::Value(v) => serde_json::to_value(v).ok(),
-                            _ => None,
-                        })
-                        .and_then(|j| serde_json::from_value::<zeron_proto::ToolCall>(j).ok())
-                        .is_some_and(|c| c.is_subagent_spawn());
-                    if !is_spawn {
-                        return Ok(false);
-                    }
-                    if let Some(r) = subagent_ref {
-                        part.insert("subagentRef", r)?;
-                    }
-                    if let Some(s) = status {
-                        part.insert("subagentStatus", s)?;
-                    }
-                    if let Some(t) = tail {
-                        part.insert("subagentTail", t)?;
-                    }
-                    self.doc.commit();
-                    return Ok(true);
+                    return Some(part);
                 }
             }
         }
-        Ok(false)
+        None
     }
 
     /// Export a snapshot (persistence) — `ExportMode::Snapshot`.
@@ -810,6 +1031,17 @@ impl SessionDoc {
             .export(ExportMode::Snapshot)
             .map_err(|e| DocError::Schema(e.to_string()))
     }
+}
+
+/// A tool part whose call is a subagent spawn ([`zeron_proto::ToolCall::is_subagent_spawn`]).
+fn is_spawn_part(part: &LoroMap) -> bool {
+    part.get("call")
+        .and_then(|v| match v {
+            loro::ValueOrContainer::Value(v) => serde_json::to_value(v).ok(),
+            _ => None,
+        })
+        .and_then(|j| serde_json::from_value::<zeron_proto::ToolCall>(j).ok())
+        .is_some_and(|c| c.is_subagent_spawn())
 }
 
 fn write_entry_scalar_fields(map: &LoroMap, entry: &SessionMessageEntry) -> Result<(), DocError> {
@@ -832,6 +1064,9 @@ fn write_entry_scalar_fields(map: &LoroMap, entry: &SessionMessageEntry) -> Resu
     }
     if let Some(duration_ms) = entry.duration_ms {
         map.insert("durationMs", duration_ms)?;
+    }
+    if let Some(stats) = &entry.turn_stats {
+        map.insert("turnStats", serde_json::to_string(stats)?)?;
     }
     Ok(())
 }
@@ -919,6 +1154,15 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     if let Some(subagent_tail) = &doc_part.subagent_tail {
         map.insert("subagentTail", subagent_tail.as_str())?;
     }
+    if let Some(summary) = &doc_part.summary {
+        map.insert("summary", summary.as_str())?;
+    }
+    if let Some(pre_tokens) = doc_part.pre_tokens {
+        map.insert("preTokens", pre_tokens as i64)?;
+    }
+    if let Some(post_tokens) = doc_part.post_tokens {
+        map.insert("postTokens", post_tokens as i64)?;
+    }
     Ok(())
 }
 
@@ -946,6 +1190,9 @@ fn entry_from_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError
         continuation_of: Option<String>,
         #[serde(default)]
         duration_ms: Option<i64>,
+        /// Atomic JSON string ([`TurnStats`]); read leniently.
+        #[serde(default)]
+        turn_stats: Option<serde_json::Value>,
     }
     match serde_json::from_value::<RawEntry>(v.clone()) {
         Ok(raw) => Ok(SessionMessageEntry {
@@ -957,6 +1204,7 @@ fn entry_from_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError
             status: raw.status,
             continuation_of: raw.continuation_of,
             duration_ms: raw.duration_ms,
+            turn_stats: raw.turn_stats.as_ref().and_then(parse_turn_stats),
         }),
         // 2026-08-10 incident rule: a missing field must cost AT MOST what
         // the field carried — never the entry, never the transcript. Rooms
@@ -1022,7 +1270,14 @@ fn salvage_entry(
             .and_then(|s| serde_json::from_value(s.clone()).ok()),
         continuation_of: str_field("continuationOf"),
         duration_ms: obj.get("durationMs").and_then(|x| x.as_i64()),
+        turn_stats: obj.get("turnStats").and_then(parse_turn_stats),
     })
+}
+
+/// `turnStats` is written as a JSON string; anything else (or a string that
+/// doesn't parse) reads as no stats — never as a failed entry.
+fn parse_turn_stats(value: &serde_json::Value) -> Option<TurnStats> {
+    value.as_str().and_then(TurnStats::parse)
 }
 
 /// Salvage one part whose strict `DocPartJson` parse failed: infer the kind
@@ -1094,6 +1349,19 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
     None
 }
 
+/// Id prefix of the system entry marking where `/clear` started a new
+/// provider session ([`zeron_proto::FRESH_SESSION_OPTION`]).
+pub const FRESH_SESSION_ENTRY_PREFIX: &str = "fresh-session:";
+
+/// Index of the first entry the current provider session can know about:
+/// the one after the last fresh-session marker, or 0 without one.
+pub fn fresh_session_start(entries: &[SessionMessageEntry]) -> usize {
+    entries
+        .iter()
+        .rposition(|entry| entry.id.starts_with(FRESH_SESSION_ENTRY_PREFIX))
+        .map_or(0, |at| at + 1)
+}
+
 /// Render-time continuation join at the entry level (`joinContinuations` in TS):
 /// concatenate continuation entries' parts onto their root, in list order.
 pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<SessionMessageEntry> {
@@ -1109,6 +1377,9 @@ pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<Sessi
                     out[at].parts.extend(entry.parts);
                     if entry.duration_ms.is_some() {
                         out[at].duration_ms = entry.duration_ms;
+                    }
+                    if entry.turn_stats.is_some() {
+                        out[at].turn_stats = entry.turn_stats;
                     }
                 } else {
                     // Orphan continuation — surface as its own entry rather than dropping.
@@ -1166,6 +1437,7 @@ impl<'a> SegmentWriter<'a> {
                 status: Some(MessageStatus::Streaming),
                 continuation_of: None,
                 duration_ms: None,
+                turn_stats: None,
             },
         )?;
         map.insert_container("parts", LoroList::new())?;
@@ -1369,6 +1641,15 @@ fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError>
     if let Some(subagent_tail) = &doc_part.subagent_tail {
         map.insert("subagentTail", subagent_tail.as_str())?;
     }
+    if let Some(summary) = &doc_part.summary {
+        map.insert("summary", summary.as_str())?;
+    }
+    if let Some(pre_tokens) = doc_part.pre_tokens {
+        map.insert("preTokens", pre_tokens as i64)?;
+    }
+    if let Some(post_tokens) = doc_part.post_tokens {
+        map.insert("postTokens", post_tokens as i64)?;
+    }
     if let Some(text) = &doc_part.text {
         // Defensive path only — the fold never rewrites earlier text.
         if let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) = map.get("text") {
@@ -1431,6 +1712,18 @@ mod tests {
     use crate::parts::fold_event_into_parts;
 
     #[test]
+    fn has_message_entries_reads_the_length_only() {
+        let doc = SessionDoc::init("chat").unwrap();
+        assert!(!doc.has_message_entries());
+        let entry: SessionMessageEntry = serde_json::from_value(serde_json::json!({
+            "id": "m", "role": "user", "parts": [], "createdAt": 1, "deviceId": "d"
+        }))
+        .unwrap();
+        doc.push_message(&entry).unwrap();
+        assert!(doc.has_message_entries());
+    }
+
+    #[test]
     fn fork_seam_round_trips_through_the_doc() {
         let doc = SessionDoc::init("fork").unwrap();
         let seam = MessagePart::Fork {
@@ -1440,6 +1733,7 @@ mod tests {
         };
         doc.push_message(&SessionMessageEntry {
             duration_ms: None,
+            turn_stats: None,
             id: "fork:side".into(),
             role: MessageRole::System,
             parts: vec![seam.clone()],
@@ -1453,6 +1747,53 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].role, MessageRole::System);
         assert_eq!(entries[0].parts, vec![seam]);
+    }
+
+    #[test]
+    fn idle_compaction_round_trips_and_older_readers_see_its_label() {
+        for part in [
+            MessagePart::Compaction {
+                id: "c0".into(),
+                summary: Some("Fixed the login bug; tests pass.".into()),
+                pre_tokens: Some(182_000),
+                post_tokens: Some(9_000),
+                error: None,
+            },
+            MessagePart::Compaction {
+                id: "c0".into(),
+                summary: None,
+                pre_tokens: Some(150_000),
+                post_tokens: None,
+                error: Some("Prompt is too long".into()),
+            },
+        ] {
+            let json = to_doc_part(&part).unwrap();
+            // What a build without the kind renders: its unknown-kind
+            // fallback reads `text`.
+            let MessagePart::Compaction { error, .. } = &part else {
+                unreachable!()
+            };
+            assert_eq!(
+                json.text.as_deref(),
+                Some(crate::compaction_label(error.as_deref()).as_str())
+            );
+            assert_eq!(from_doc_part(json), part);
+            // And through the document itself, field by field.
+            let doc = SessionDoc::init("compacted").unwrap();
+            doc.push_message(&SessionMessageEntry {
+                duration_ms: None,
+                turn_stats: None,
+                id: "a1".into(),
+                role: MessageRole::Assistant,
+                parts: vec![part.clone()],
+                created_at: 1,
+                device_id: "dev".into(),
+                status: Some(MessageStatus::Complete),
+                continuation_of: None,
+            })
+            .unwrap();
+            assert_eq!(doc.read_entries().unwrap()[0].parts, vec![part]);
+        }
     }
     use zeron_proto::{AgentEvent, ToolCall};
 
@@ -1474,6 +1815,7 @@ mod tests {
                 status: Some(MessageStatus::Complete),
                 continuation_of: (segment > 0).then(|| "segment-0".into()),
                 duration_ms: None,
+                turn_stats: None,
             })
             .unwrap();
         }
@@ -1494,6 +1836,51 @@ mod tests {
             doc.export_snapshot().unwrap(),
             "preview never mutates storage"
         );
+    }
+
+    #[test]
+    fn turn_stats_stamp_merge_files_and_survive_sync() {
+        let doc = SessionDoc::init("receipts").unwrap();
+        let parts = vec![MessagePart::Text {
+            id: "t0".into(),
+            text: "done".into(),
+        }];
+        let writer = SegmentWriter::begin(&doc, "a", "owner", 1).unwrap();
+        writer.finish(&parts, MessageStatus::Complete).unwrap();
+        let stats = TurnStats {
+            instance: None,
+            model: Some("claude-opus-5-5".into()),
+            wait_ms: Some(2_000),
+            ..Default::default()
+        };
+        assert!(doc.set_turn_stats("a", &stats).unwrap());
+        assert!(!doc.set_turn_stats("missing", &stats).unwrap());
+        let files = vec![ToolDiffStat {
+            path: "src/main.rs".into(),
+            additions: 3,
+            deletions: 1,
+        }];
+        // The diff lands later and keeps what was stamped first.
+        assert!(doc.set_turn_files("a", files.clone()).unwrap());
+        let expected = TurnStats {
+            instance: None,
+            files: Some(files),
+            ..stats
+        };
+        assert_eq!(
+            doc.read_entries().unwrap()[0].turn_stats.as_ref(),
+            Some(&expected)
+        );
+        let imported = LoroDoc::new();
+        imported.import(&doc.export_snapshot().unwrap()).unwrap();
+        let loaded = SessionDoc::from_doc(imported);
+        assert_eq!(loaded.read_entries().unwrap()[0].turn_stats, Some(expected));
+        // A garbage stamp costs only the stats, never the entry.
+        let map = doc.message_map("a").unwrap();
+        map.insert("turnStats", "{not json").unwrap();
+        let entries = doc.read_entries().unwrap();
+        assert_eq!(entries[0].turn_stats, None);
+        assert_eq!(entries[0].parts, parts);
     }
 
     #[test]
@@ -1585,6 +1972,7 @@ mod tests {
             status: Some(MessageStatus::Complete),
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         }
     }
 
@@ -1756,6 +2144,10 @@ mod tests {
             ),
         ];
         w.sync(&parts).unwrap();
+        // The engine asks the same question before it opens a subagent doc.
+        assert!(doc.has_subagent_spawn("toolu_spawn"));
+        assert!(!doc.has_subagent_spawn("toolu_bash"));
+        assert!(!doc.has_subagent_spawn("toolu_elsewhere"));
         assert!(
             doc.update_subagent_chip(
                 "toolu_spawn",
@@ -1812,6 +2204,7 @@ mod tests {
             status: Some(MessageStatus::Aborted),
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         })
         .unwrap();
         assert!(!doc.resolve_input("nope").unwrap());
@@ -2080,6 +2473,7 @@ mod tests {
             status: Some(MessageStatus::Complete),
             continuation_of: None,
             duration_ms: None,
+            turn_stats: None,
         })
         .unwrap();
         let entries = doc.read_entries().unwrap();

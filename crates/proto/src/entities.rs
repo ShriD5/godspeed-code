@@ -161,6 +161,11 @@ impl Space {
 #[serde(rename_all = "camelCase")]
 pub struct ChatConfig {
     pub harness: HarnessId,
+    /// The provider instance this chat runs on (see
+    /// [`crate::provider_instance`]). `None` — every chat from before
+    /// instances — is the provider's default instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
     #[serde(default)]
@@ -233,7 +238,9 @@ pub struct Chat {
     pub harness_session_cwd: Option<String>,
     /// The space this chat belongs to. Invariant: `Some` for every UI-created
     /// chat; rows with a missing/dangling space id are not rendered (the host
-    /// device's repair sweep deletes its own danglers).
+    /// device's repair sweep deletes its own danglers). Fixed once the chat has
+    /// had a first turn — before that, an agent may re-home itself via
+    /// `set_chat_project`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_id: Option<String>,
     /// Synced LWW seen marker — compared against `last_message_at` to derive
@@ -254,6 +261,17 @@ pub struct Chat {
     /// deleted) is tolerated rather than cascaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_chat_id: Option<String>,
+    /// Set while the chat's last turn is stopped on a usage limit: the
+    /// sidebar's Limited status and the composer's recovery banner read it,
+    /// and the host's recovery timer acts on it. Written only through
+    /// `set_chat_limit` (never by a whole-row upsert, so a stale row can't
+    /// clear it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<ChatLimit>,
+    /// Settled or snoozed out of the active list. Written only through
+    /// `set_chat_lifecycle`, like `limit`.
+    #[serde(default)]
+    pub lifecycle: ChatLifecycle,
 }
 
 impl Chat {
@@ -280,8 +298,187 @@ impl Chat {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Thread lifecycle
+// ---------------------------------------------------------------------------
+
+/// Where a chat sits in the user's attention.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum LifecycleState {
+    #[default]
+    Active,
+    /// Done for now: out of the active list until new activity or a wake.
+    Settled,
+    /// Out of the active list until `until`, or until new activity.
+    Snoozed { until: DateTime<Utc> },
+}
+
+/// A chat's lifecycle on its registry row: one field, so concurrent settle
+/// and snooze writes resolve to one state rather than a hybrid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLifecycle {
+    #[serde(flatten)]
+    pub state: LifecycleState,
+    /// When the state was set. Auto-settle counts inactivity from the later
+    /// of this and the last message, so waking a thread restarts its clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<DateTime<Utc>>,
+}
+
+impl ChatLifecycle {
+    pub fn new(state: LifecycleState, at: DateTime<Utc>) -> Self {
+        Self {
+            state,
+            changed_at: Some(at),
+        }
+    }
+
+    /// The state as of `now`: a snooze that has run out reads Active.
+    pub fn at(&self, now: DateTime<Utc>) -> LifecycleState {
+        match self.state {
+            LifecycleState::Snoozed { until } if until <= now => LifecycleState::Active,
+            state => state,
+        }
+    }
+}
+
+/// Device setting for chats this engine hosts (`GetChatLifecycleSettings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLifecycleSettings {
+    /// Settle idle threads after this many days without activity; `None`
+    /// (the default) never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_settle_after_days: Option<u32>,
+    /// Compact an idle Claude chat with a large context shortly before its
+    /// prompt cache expires, so the next turn starts small instead of
+    /// re-reading the whole history at full price. On by default; a writer
+    /// that predates the field leaves it on.
+    #[serde(default = "default_true")]
+    pub compact_idle_chats: bool,
+}
+
+impl Default for ChatLifecycleSettings {
+    fn default() -> Self {
+        Self {
+            auto_settle_after_days: None,
+            compact_idle_chats: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Usage-limit recovery
+// ---------------------------------------------------------------------------
+
+/// What a Limited chat does when its window resets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LimitRecovery {
+    /// Nothing scheduled: the composer banner asks.
+    #[default]
+    Ask,
+    /// Continue the same session automatically once the reset passes.
+    ResumeAtReset,
+    /// Marked out of the way until the reset; then the chat simply stops
+    /// being Limited and anything queued goes out.
+    Snoozed,
+}
+
+/// Where a Limited chat's reset time came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LimitResetSource {
+    /// The provider named it with the failure.
+    Provider,
+    /// Read from the exhausted window of the account's usage meters.
+    UsageWindow,
+    /// Picked in the banner because nobody else knew.
+    User,
+}
+
+/// A chat whose last turn the provider refused for a usage limit. Rides
+/// the chat's registry row (persisted and synced like the rest of it) until
+/// the chat resumes, a snoozed reset passes, or someone dismisses it.
+/// Recovery always continues the same chat on the same account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLimit {
+    pub limited_at: DateTime<Utc>,
+    /// When the window reopens; `None` when nothing said (the banner asks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_source: Option<LimitResetSource>,
+    /// The window that ran out, when the provider named it ("5-hour").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub recovery: LimitRecovery,
+    /// The login the limit hit, once the host has looked it up. A scheduled
+    /// resume only fires while that same login is active; `None` asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<LimitLogin>,
+}
+
+/// The harness login a usage limit belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitLogin {
+    pub harness: HarnessId,
+    /// An opaque digest of the active account; `None` when the harness runs
+    /// without an account login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+impl ChatLimit {
+    /// The reset has passed (a chat with no reset time is never due).
+    pub fn due(&self, now: DateTime<Utc>) -> bool {
+        self.reset_at.is_some_and(|at| at <= now)
+    }
+
+    /// Sends wait instead of running into the limit: until the reset, and
+    /// past it while a scheduled resume has yet to send its continuation
+    /// (which goes first).
+    pub fn holds_sends(&self, now: DateTime<Utc>) -> bool {
+        !self.due(now) || self.recovery == LimitRecovery::ResumeAtReset
+    }
+}
+
+/// Device setting for chats this engine hosts (`GetLimitRecoverySettings`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitRecoverySettings {
+    /// Arm "Resume at reset" on every newly Limited chat whose reset time is
+    /// known; off, the banner asks.
+    #[serde(default)]
+    pub auto_resume: bool,
+}
+
+/// A choice from the composer's limit banner (`SetChatLimitRecovery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LimitRecoveryAction {
+    /// Continue the session at the reset, or at the given time when no
+    /// reset is known (a time in the past retries now).
+    Resume,
+    /// Out of the way until the reset.
+    Snooze,
+    /// Cancel a scheduled resume or snooze; the chat stays Limited.
+    Ask,
+    /// Drop the Limited state now; anything held goes out.
+    Dismiss,
+}
+
 /// Display status for a chat row/tab: the four user-facing states plus a
-/// distinct Errored. Derived — never stored.
+/// distinct Errored and Limited. Derived — never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatIndicator {
@@ -290,6 +487,9 @@ pub enum ChatIndicator {
     /// Waiting on a permission approval.
     AwaitingApproval,
     Errored,
+    /// Stopped on a usage limit until its window resets (`Chat::limit`).
+    /// Seen or not: the chat is waiting on something either way.
+    Limited,
     /// Finished running (or errored out) but not seen yet on any device.
     Completed,
     Idle,
@@ -304,6 +504,7 @@ pub fn chat_indicator(chat: &Chat, live: Option<&Session>) -> ChatIndicator {
             ChatIndicator::AwaitingApproval
         }
         Some(SessionStatus::AwaitingInput) => ChatIndicator::AwaitingInput,
+        _ if chat.limit.is_some() => ChatIndicator::Limited,
         Some(SessionStatus::Errored) if chat.unseen() => ChatIndicator::Errored,
         _ if chat.unseen() => ChatIndicator::Completed,
         _ => ChatIndicator::Idle,
@@ -379,6 +580,12 @@ pub struct RepoRef {
     /// Path of the linked worktree this branch is checked out in, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Ports reserved for that worktree by its project's environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_ports: Option<crate::WorktreePorts>,
+    /// That worktree is asleep: its terminals and dev servers are stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree_sleeping: bool,
 }
 
 /// Public Git reference attached to a commit in the history graph.
@@ -516,6 +723,21 @@ impl WorktreeSettings {
             .as_deref()
             .unwrap_or(DEFAULT_WORKTREE_BRANCH_PREFIX)
     }
+}
+
+/// A prefix that keeps `<prefix><generated-name>` a valid branch name
+/// (`git check-ref-format --branch`), checked without running git. Empty is
+/// allowed: plain generated names.
+pub fn valid_worktree_branch_prefix(prefix: &str) -> bool {
+    prefix.len() <= 64
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        && !prefix.starts_with(['-', '/', '.'])
+        && !prefix.contains("..")
+        && !prefix.contains("//")
+        && !prefix.contains("/.")
+        && !prefix.split('/').any(|part| part.ends_with(".lock"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1135,6 +1357,9 @@ pub struct ChangeRequestDetail {
     /// reviews are the viewer's. Absent from older engines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer_login: Option<String>,
+    /// The serving engine's watch on this pull request, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<crate::pull_request_actions::PullRequestWatch>,
 }
 
 impl ChangeRequestDetail {
@@ -1406,6 +1631,13 @@ pub enum AgentLoginStatus {
     Error,
 }
 
+/// Labels of Cursor's usage windows. The composer's plan ring picks between
+/// them by the selected model, so the engine (which writes them) and the UI
+/// (which reads them) share these.
+pub const CURSOR_USAGE_CURSOR: &str = "Cursor";
+pub const CURSOR_USAGE_GROK: &str = "Grok";
+pub const CURSOR_USAGE_OTHER: &str = "Other";
+
 /// CLI plan rate-limit window (accounts settings meters) — NOT app token accounting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1485,6 +1717,11 @@ pub struct TerminalSession {
     pub cwd: String,
     /// Shell basename (`zsh`, `bash`, …) for the tab label.
     pub shell: String,
+    /// The host answers the terminal's queries itself (device attributes,
+    /// cursor position, …), so a viewer must not answer them too. Absent
+    /// from hosts that predate it, whose viewers answer as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_replies: bool,
 }
 
 /// One `SubscribeTerminal` stream item. `seq` is a per-terminal monotonic counter
@@ -1593,6 +1830,68 @@ pub struct ChatConnectivity {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// Limited outranks the seen/unseen derivations but never a live turn:
+    /// a resumed chat reads Working while its continuation runs.
+    #[test]
+    fn a_limited_chat_reads_limited_until_it_runs_again() {
+        let at = Utc.timestamp_opt(1_000, 0).unwrap();
+        let mut chat = Chat {
+            id: "c".into(),
+            device_id: "d".into(),
+            title: None,
+            archived: false,
+            cwd: None,
+            branch: None,
+            checkout_id: None,
+            source_context: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: Some(at),
+            created_at: at,
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(at),
+            room_gen: None,
+            parent_chat_id: None,
+            limit: None,
+            lifecycle: Default::default(),
+        };
+        let session = |status| Session {
+            last_completed_turn: None,
+            chat_id: "c".into(),
+            device_id: "d".into(),
+            status,
+            started_at: None,
+            updated_at: at,
+            running_subagents: 0,
+            background_tasks: 0,
+            awaiting_approval: false,
+        };
+        assert_eq!(chat_indicator(&chat, None), ChatIndicator::Idle);
+        chat.limit = Some(ChatLimit {
+            limited_at: at,
+            reset_at: None,
+            reset_source: None,
+            window: None,
+            recovery: LimitRecovery::Ask,
+            login: None,
+        });
+        assert_eq!(chat_indicator(&chat, None), ChatIndicator::Limited);
+        let errored = session(SessionStatus::Errored);
+        assert_eq!(chat_indicator(&chat, Some(&errored)), ChatIndicator::Limited);
+        let working = session(SessionStatus::Working);
+        assert_eq!(chat_indicator(&chat, Some(&working)), ChatIndicator::Working);
+        let limit = chat.limit.as_mut().unwrap();
+        assert!(!limit.due(at), "no reset time is never due");
+        limit.reset_at = Some(at);
+        assert!(limit.due(at));
+        assert_eq!(
+            serde_json::to_value(&*limit).unwrap(),
+            serde_json::json!({"limitedAt": "1970-01-01T00:16:40Z", "resetAt": "1970-01-01T00:16:40Z", "recovery": "ask"})
+        );
+    }
 
     #[test]
     fn outside_workspace_reads_round_trip_without_breaking_older_reasons() {

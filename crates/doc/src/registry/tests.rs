@@ -261,6 +261,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         checkout_id: None,
         source_context: None,
         config: Some(ChatConfig {
+            instance: None,
             harness: HarnessId::Mock,
             model: Some("mock-1".into()),
             reasoning: None,
@@ -274,6 +275,8 @@ fn chat(id: &str, device_id: &str) -> Chat {
         harness_session_id: None,
         harness_session_cwd: None,
         parent_chat_id: Some("parent-chat".into()),
+        limit: None,
+        lifecycle: Default::default(),
         space_id: None,
         last_seen_at: None,
         room_gen: None,
@@ -611,6 +614,19 @@ fn chat_seen_is_monotonic() {
         Some(ts(5_000))
     );
     assert!(!ws.set_chat_seen("nope", ts(1)).unwrap());
+}
+
+#[test]
+fn notify_parent_is_opt_in_and_survives_chat_upserts() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    assert!(!ws.chat_notifies_parent("chat-1").unwrap());
+    assert!(ws.set_chat_notify_parent("chat-1", true).unwrap());
+    assert!(ws.chat_notifies_parent("chat-1").unwrap());
+
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    assert!(ws.chat_notifies_parent("chat-1").unwrap());
+    assert!(!ws.set_chat_notify_parent("missing", true).unwrap());
 }
 
 #[test]
@@ -1315,6 +1331,83 @@ fn sidebar_sections_keep_placed_order_across_devices() {
     );
     a.write_sidebar_location("one", "later");
     assert_eq!(order(&a), ["legacy", "two", "three"]);
+}
+
+#[test]
+fn sidebar_sections_reorder_and_converge_across_devices() {
+    use zeron_proto::SidebarSectionChange::*;
+    let mut a = RegistryDoc::new("a");
+    let mut b = RegistryDoc::new("b");
+    let mut server = HashMap::new();
+    let mut seq = 0;
+    let create = |doc: &mut RegistryDoc, id: &str| {
+        section_change(
+            doc,
+            Create {
+                id: id.into(),
+                name: id.into(),
+            },
+        )
+    };
+    let moved = |doc: &mut RegistryDoc, id: &str, after: Option<&str>, before: Option<&str>| {
+        section_change(
+            doc,
+            Move {
+                id: id.into(),
+                after: after.map(Into::into),
+                before: before.map(Into::into),
+            },
+        )
+    };
+    let order = |doc: &RegistryDoc| {
+        doc.sidebar_preferences()
+            .unwrap()
+            .sections
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    for id in ["one", "two", "three"] {
+        create(&mut a, id);
+    }
+    // Unmoved sections keep creation order.
+    assert_eq!(order(&a), ["one", "two", "three"]);
+    moved(&mut a, "three", None, Some("one"));
+    assert_eq!(order(&a), ["three", "one", "two"]);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(order(&b), ["three", "one", "two"]);
+    // A section created later, keyless as an older engine writes it, appends.
+    create(&mut b, "four");
+    assert_eq!(order(&b), ["three", "one", "two", "four"]);
+    // Concurrent moves of different sections both survive.
+    moved(&mut a, "one", Some("two"), None);
+    moved(&mut b, "four", None, Some("three"));
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(order(&a), order(&b));
+    assert_eq!(order(&a), ["four", "three", "two", "one"]);
+    // Concurrent moves of the same section: the later one wins everywhere.
+    moved(&mut a, "two", None, Some("four"));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    moved(&mut b, "two", Some("one"), None);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(order(&a), order(&b));
+    assert_eq!(order(&a), ["four", "three", "one", "two"]);
+    // Moving a deleted section is a no-op, and its anchors may be gone.
+    section_change(&mut a, Delete { id: "three".into() });
+    moved(&mut a, "three", None, Some("four"));
+    moved(&mut a, "one", Some("three"), None);
+    assert_eq!(order(&a), ["four", "two", "one"]);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    // Keying a new section leaves the keyed ones alone, so a concurrent
+    // move on another device survives a later move that keys it.
+    moved(&mut a, "one", None, Some("four"));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    create(&mut b, "five");
+    moved(&mut b, "two", Some("five"), None);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    assert_eq!(order(&a), order(&b));
+    assert_eq!(order(&a), ["one", "four", "five", "two"]);
 }
 
 #[test]
@@ -2225,4 +2318,278 @@ fn attaching_an_edge_after_local_only_writes_reseeds_them() {
     let mut doc = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "dev-a").unwrap();
     doc.set_local_only(false);
     assert_eq!(doc.pending_len(), 0);
+}
+
+/// The limit marker round-trips through its own setter, survives a
+/// whole-row upsert from a stale copy (upserts never carry it), clears with
+/// `None`, and a newer peer's recovery mode costs the marker, not the row.
+#[test]
+fn chat_limit_marker_has_its_own_writer() {
+    use zeron_proto::{ChatLimit, LimitLogin, LimitRecovery, LimitResetSource};
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    let limit = ChatLimit {
+        limited_at: ts(5_000),
+        reset_at: Some(ts(9_000)),
+        reset_source: Some(LimitResetSource::Provider),
+        window: Some("5-hour".into()),
+        recovery: LimitRecovery::ResumeAtReset,
+        login: Some(LimitLogin {
+            harness: zeron_proto::HarnessId::ClaudeCode,
+            fingerprint: Some("digest".into()),
+        }),
+    };
+    assert!(ws.set_chat_limit("chat-1", Some(&limit)).unwrap());
+    assert_eq!(
+        ws.chat("chat-1").unwrap().unwrap().limit.as_ref(),
+        Some(&limit)
+    );
+    let mut stale = chat("chat-1", "dev-a");
+    stale.title = Some("renamed".into());
+    ws.upsert_chat(&stale).unwrap();
+    let row = ws.chat("chat-1").unwrap().unwrap();
+    assert_eq!(row.title.as_deref(), Some("renamed"));
+    assert_eq!(row.limit.as_ref(), Some(&limit));
+    assert!(ws.set_chat_limit("chat-1", None).unwrap());
+    assert_eq!(ws.chat("chat-1").unwrap().unwrap().limit, None);
+    assert!(!ws.set_chat_limit("missing", Some(&limit)).unwrap());
+
+    ws.write(
+        KIND_CHATS,
+        "chat-1",
+        OpKind::Update,
+        fields([(
+            "limit",
+            json!({"limitedAt": 5000, "recovery": "fromTheFuture"}),
+        )]),
+    );
+    let row = ws.chat("chat-1").unwrap().unwrap();
+    assert_eq!(row.limit, None);
+    assert_eq!(row.title.as_deref(), Some("renamed"));
+}
+
+/// The lifecycle reads Active on rows that never had one, round-trips
+/// through its own setter, survives a stale whole-row upsert, wakes on
+/// activity, and a state from a newer peer shows the row as active.
+#[test]
+fn chat_lifecycle_has_its_own_writer_and_defaults_to_active() {
+    use zeron_proto::{ChatLifecycle, LifecycleState};
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    assert_eq!(
+        ws.chat("chat-1").unwrap().unwrap().lifecycle,
+        ChatLifecycle::default()
+    );
+
+    let snoozed = ChatLifecycle::new(LifecycleState::Snoozed { until: ts(9_000) }, ts(5_000));
+    assert!(ws.set_chat_lifecycle("chat-1", &snoozed).unwrap());
+    ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    assert_eq!(ws.chat("chat-1").unwrap().unwrap().lifecycle, snoozed);
+
+    assert!(ws.wake_chat("chat-1", ts(6_000)).unwrap());
+    assert_eq!(
+        ws.chat("chat-1").unwrap().unwrap().lifecycle,
+        ChatLifecycle::new(LifecycleState::Active, ts(6_000))
+    );
+    assert!(
+        !ws.wake_chat("chat-1", ts(7_000)).unwrap(),
+        "already active"
+    );
+
+    ws.write(
+        KIND_CHATS,
+        "chat-1",
+        OpKind::Update,
+        fields([("lifecycle", json!({"state": "fromTheFuture"}))]),
+    );
+    let row = ws.chat("chat-1").unwrap().unwrap();
+    assert_eq!(row.lifecycle.state, LifecycleState::Active);
+    assert_eq!(row.id, "chat-1");
+}
+
+fn conductor(id: &str, main_chat: &str) -> zeron_proto::Conductor {
+    zeron_proto::Conductor {
+        id: id.into(),
+        name: "Acme".into(),
+        purpose: Some("Ship billing".into()),
+        folder: "/code/acme".into(),
+        device_id: "dev-a".into(),
+        main_chat_id: main_chat.into(),
+        space_ids: vec!["space-1".into()],
+        config: None,
+        notes: String::new(),
+        archived: false,
+        created_at: ts(1_000),
+    }
+}
+
+fn chat_under(id: &str, parent: Option<&str>) -> Chat {
+    let mut c = chat(id, "dev-a");
+    c.parent_chat_id = parent.map(str::to_string);
+    c
+}
+
+#[test]
+fn conductor_row_round_trips() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    assert_eq!(ws.conductor("c1"), Some(conductor("c1", "main")));
+    assert_eq!(ws.conductors().len(), 1);
+    assert!(ws.conductor("nope").is_none());
+    assert!(ws.upsert_conductor(&conductor("", "main")).is_err());
+}
+
+#[test]
+fn membership_depth_counts_from_main_chat() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    ws.upsert_chat(&chat_under("main", None)).unwrap();
+    ws.upsert_chat(&chat_under("sub", Some("main"))).unwrap();
+    ws.upsert_chat(&chat_under("nested", Some("sub"))).unwrap();
+    ws.upsert_chat(&chat_under("elsewhere", None)).unwrap();
+    let depth = |id: &str| ws.conductor_of_chat(id).map(|m| (m.conductor_id, m.depth));
+    assert_eq!(depth("main"), Some(("c1".into(), 0)));
+    assert_eq!(depth("sub"), Some(("c1".into(), 1)));
+    assert_eq!(depth("nested"), Some(("c1".into(), 2)));
+    assert_eq!(depth("elsewhere"), None);
+}
+
+#[test]
+fn membership_survives_dangling_parent_as_none() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    ws.upsert_chat(&chat_under("orphan", Some("deleted-parent")))
+        .unwrap();
+    assert_eq!(ws.conductor_of_chat("orphan"), None);
+    assert_eq!(ws.conductor_of_chat("unknown-chat"), None);
+}
+
+#[test]
+fn membership_terminates_on_parent_cycle() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    ws.upsert_chat(&chat_under("a", Some("b"))).unwrap();
+    ws.upsert_chat(&chat_under("b", Some("a"))).unwrap();
+    assert_eq!(ws.conductor_of_chat("a"), None);
+}
+
+#[test]
+fn conductor_updates_notes_and_clears_purpose() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    assert!(ws.set_conductor_notes("c1", "release on fridays").unwrap());
+    assert_eq!(ws.conductor("c1").unwrap().notes, "release on fridays");
+    assert!(!ws.set_conductor_notes("missing", "x").unwrap());
+    let too_big = "x".repeat(zeron_proto::MAX_NOTES_BYTES + 1);
+    assert!(ws.set_conductor_notes("c1", &too_big).is_err());
+
+    let cleared = zeron_proto::UpdateConductorParams {
+        id: "c1".into(),
+        purpose: Some("  ".into()),
+        archived: Some(true),
+        ..Default::default()
+    };
+    assert!(ws.update_conductor(&cleared).unwrap());
+    let c = ws.conductor("c1").unwrap();
+    assert_eq!(c.purpose, None);
+    assert!(c.archived);
+    assert_eq!(c.notes, "release on fridays");
+}
+
+#[test]
+fn conductor_spaces_replace_the_list() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    assert!(
+        ws.set_conductor_spaces("c1", &["s1".into(), "s2".into()])
+            .unwrap()
+    );
+    assert_eq!(ws.conductor("c1").unwrap().space_ids, vec!["s1", "s2"]);
+}
+
+/// A conductor with every field at its longest: full notes (with line
+/// breaks, as real notes have), the longest name and purpose, a PATH_MAX
+/// folder, eight repos and a configured agent.
+fn largest_conductor(device: &str) -> zeron_proto::Conductor {
+    use zeron_proto::conductor::{MAX_NAME_BYTES, MAX_PURPOSE_BYTES};
+    let uuid = |n: usize| format!("{n:08}-0000-4000-8000-000000000000");
+    let line = format!("{}\n", "n".repeat(79));
+    let mut notes = line.repeat(zeron_proto::MAX_NOTES_BYTES / line.len() + 1);
+    notes.truncate(zeron_proto::MAX_NOTES_BYTES);
+    zeron_proto::Conductor {
+        id: uuid(1),
+        name: "a".repeat(MAX_NAME_BYTES),
+        purpose: Some("p".repeat(MAX_PURPOSE_BYTES)),
+        folder: format!("/{}", "f".repeat(1023)),
+        device_id: device.into(),
+        main_chat_id: uuid(2),
+        space_ids: (10..18).map(uuid).collect(),
+        config: Some(ChatConfig {
+            instance: None,
+            harness: HarnessId::ClaudeCode,
+            model: Some("claude-opus-5-5".into()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            access_mode: Some(zeron_proto::AccessMode::default()),
+        }),
+        notes,
+        archived: false,
+        created_at: ts(1_000),
+    }
+}
+
+#[test]
+fn every_conductor_write_fits_the_per_change_budget() {
+    let device = "00000000-0000-4000-8000-0000000000aa";
+    let mut ws = RegistryDoc::new(device);
+    let big = largest_conductor(device);
+    assert_eq!(big.notes.len(), zeron_proto::MAX_NOTES_BYTES);
+    ws.upsert_conductor(&big).unwrap();
+    assert!(ws.set_conductor_notes(&big.id, &big.notes).unwrap());
+    assert!(ws.set_conductor_spaces(&big.id, &big.space_ids).unwrap());
+    let patch = zeron_proto::UpdateConductorParams {
+        id: big.id.clone(),
+        name: Some(big.name.clone()),
+        purpose: big.purpose.clone(),
+        config: big.config.clone(),
+        archived: Some(true),
+    };
+    assert!(ws.update_conductor(&patch).unwrap());
+    for op in ws.pending.iter().flat_map(|b| &b.ops) {
+        assert!(
+            fits_op_budget(op),
+            "{} bytes",
+            serde_json::to_vec(op).unwrap().len()
+        );
+    }
+    // A recovery re-seed pushes the whole row with every clock; it fits too.
+    let row = ws.overlay_row(KIND_CONDUCTORS, &big.id).unwrap();
+    assert!(fits_op_budget(&row_to_seed_op(&row)));
+}
+
+#[test]
+fn conductor_writes_over_the_budget_are_refused_before_they_queue() {
+    let mut ws = RegistryDoc::new("dev-a");
+    ws.upsert_conductor(&conductor("c1", "main")).unwrap();
+    let queued = ws.pending_ops_len();
+    // Under the byte cap, but JSON escaping doubles every quote.
+    let quotes = "\"".repeat(zeron_proto::MAX_NOTES_BYTES);
+    let err = ws.set_conductor_notes("c1", &quotes).unwrap_err();
+    assert!(err.to_string().contains("too large to sync"), "{err}");
+    assert_eq!(ws.pending_ops_len(), queued);
+    assert_eq!(ws.conductor("c1").unwrap().notes, "");
+
+    let mut huge = conductor("c2", "main-2");
+    huge.notes = quotes;
+    assert!(ws.upsert_conductor(&huge).is_err());
+    assert!(ws.conductor("c2").is_none());
+
+    let too_long = zeron_proto::UpdateConductorParams {
+        id: "c1".into(),
+        name: Some("a".repeat(zeron_proto::conductor::MAX_NAME_BYTES + 1)),
+        ..Default::default()
+    };
+    assert!(ws.update_conductor(&too_long).is_err());
+    assert_eq!(ws.pending_ops_len(), queued);
 }

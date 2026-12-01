@@ -32,6 +32,7 @@ async fn turn(
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt,
         harness: None,
@@ -47,6 +48,7 @@ async fn turn(
         worktree: None,
         resume: session.clone(),
         access: None,
+        env: Default::default(),
     };
     let mut stream = harness
         .run(request, controls)
@@ -154,6 +156,7 @@ async fn parked(harness: &CursorHarness, count: usize) {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: format!(
             "Remember this exact token: {nonce}. Reply only that token. Do not use tools or files."
@@ -171,6 +174,7 @@ async fn parked(harness: &CursorHarness, count: usize) {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let mut id = String::new();
@@ -268,6 +272,7 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: if cancel {
             format!(
@@ -289,6 +294,7 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
         worktree: None,
         resume: seed,
         access: None,
+        env: Default::default(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let producer = tokio::spawn(async move {
@@ -410,6 +416,7 @@ async fn history(harness: &CursorHarness, count: usize) {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: format!(
             "Remember this token in conversation history: {}. Run shell command `sleep 3`, then reply only the token. Every later user message adds a token; retain them all without writing files.",
@@ -428,6 +435,7 @@ async fn history(harness: &CursorHarness, count: usize) {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let (start_tx, start_rx) = oneshot::channel();

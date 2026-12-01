@@ -288,6 +288,20 @@ fn subagents_open_a_child_transcript_and_count_as_background_work() {
 }
 
 #[test]
+fn failed_turns_classify_usage_limits_apart_from_context_overflow() {
+    let mut norm = Normalizer::default();
+    norm.turn_completed(&json!({"turnId":"t","terminal":"failed","error":{"kind":"usageLimitExceeded","message":"You have used your 5-hour allowance","resetsAt":4102444800i64}}));
+    assert_eq!(norm.status(), DoneStatus::Errored);
+    assert_eq!(norm.limit, Some(chrono::DateTime::from_timestamp(4_102_444_800, 0)));
+    norm.turn_completed(&json!({"turnId":"t2","terminal":"failed","error":{"kind":"providerError","message":"429 Too Many Requests"}}));
+    assert_eq!(norm.limit, Some(None));
+    norm.turn_completed(&json!({"turnId":"t3","terminal":"failed","error":{"kind":"contextLimit","message":"The conversation exceeds the context window"}}));
+    assert_eq!(norm.limit, None);
+    norm.turn_completed(&json!({"turnId":"t4","terminal":"completed"}));
+    assert_eq!(norm.limit, None);
+}
+
+#[test]
 fn turn_terminals_decide_status_and_a_logged_out_cli_says_so() {
     let mut norm = Normalizer::default();
     norm.turn_completed(&json!({"turnId":"t","terminal":"failed","error":{"kind":"authRequired","message":"no credential","retryable":false}}));
@@ -311,7 +325,9 @@ fn usage_notifications_map_to_billing_and_context_occupancy() {
         usage,
         [AgentEvent::Usage {
             input_tokens: 130,
-            output_tokens: 12
+            output_tokens: 12,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         }]
     );
     let context = norm.map(
@@ -496,6 +512,7 @@ fn model_rows_map_efforts_and_fall_back_to_the_cli_ladder() {
 #[test]
 fn launch_settings_follow_the_sandbox_and_approval_posture() {
     let mut request = RunRequest {
+        instance: None,
         prompt: "p".into(),
         harness: None,
         model: Some("default".into()),
@@ -509,6 +526,7 @@ fn launch_settings_follow_the_sandbox_and_approval_posture() {
         worktree: None,
         mcp: None,
         access: None,
+        env: Default::default(),
     };
     assert_eq!(serve_args(&request), ["--trust-workspace"]);
     assert_eq!(picked_model(&request), None);
@@ -584,4 +602,12 @@ async fn prompts_become_text_and_inlinable_image_parts() {
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
+}
+
+/// A steer stays at its step boundary until a real Muse host has shown that
+/// a stop keeps its background work and doesn't abort a turn that is only
+/// writing (Codex's background commands stayed open and did just that).
+#[test]
+fn a_steer_does_not_stop_the_turn() {
+    assert!(!MuseHarness::new().steer_stops_tool());
 }

@@ -7,6 +7,8 @@
 //! defaults, and loaded values are clamped so a hand-edited file can't wedge the
 //! layout.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,17 +22,25 @@ pub mod accounts;
 pub mod agents;
 pub mod appearance;
 pub mod archived;
+pub mod build_slots;
 pub mod composer;
 pub mod devices;
+pub mod servers;
 pub mod files;
 pub mod harnesses;
 pub mod import;
 pub mod notifications;
+pub mod question_timeout;
 pub mod shortcuts;
+pub mod telegram;
 pub mod thread_naming;
+pub mod telemetry;
+pub mod thread_lifecycle;
+pub mod usage_limits;
 pub mod wallpaper;
 pub mod wallpaper_colors;
 pub mod widgets;
+mod worktree_storage;
 mod worktrees;
 
 /// Sidebar drag-resize bounds (px). The minimum keeps the sidebar options
@@ -159,6 +169,125 @@ impl NewThreadBackgroundEffect {
             Self::Scanlines => "Adds a pronounced horizontal display-line texture.",
         }
     }
+}
+
+/// The face Markdown math is set in. Every face is bundled, so the choice
+/// never depends on what the device has installed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MathFont {
+    #[default]
+    Fira,
+    StixTwo,
+    ComputerModern,
+    Libertinus,
+    Pagella,
+    Euler,
+}
+
+impl MathFont {
+    pub const ALL: [Self; 6] = [
+        Self::Fira,
+        Self::StixTwo,
+        Self::ComputerModern,
+        Self::Libertinus,
+        Self::Pagella,
+        Self::Euler,
+    ];
+
+    /// The name stored in the settings file.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Fira => "fira",
+            Self::StixTwo => "stixTwo",
+            Self::ComputerModern => "computerModern",
+            Self::Libertinus => "libertinus",
+            Self::Pagella => "pagella",
+            Self::Euler => "euler",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fira => "Fira Math",
+            Self::StixTwo => "STIX Two",
+            Self::ComputerModern => "Computer Modern",
+            Self::Libertinus => "Libertinus",
+            Self::Pagella => "Palatino",
+            Self::Euler => "Euler",
+        }
+    }
+
+    /// The short note beside the label in the menu.
+    pub const fn style(self) -> &'static str {
+        match self {
+            Self::Fira => "Sans",
+            Self::StixTwo | Self::Libertinus | Self::Pagella => "Serif",
+            Self::ComputerModern => "LaTeX",
+            Self::Euler => "Upright",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Fira => "A sans face that sits beside the interface font.",
+            Self::StixTwo => "A Times-like serif face with the TeX look.",
+            Self::ComputerModern => "A serif face with the classic LaTeX look.",
+            Self::Libertinus => "A warm serif book face.",
+            Self::Pagella => "A Palatino serif face, from TeX Gyre Pagella.",
+            Self::Euler => "Zapf's upright, hand-drawn math.",
+        }
+    }
+
+    pub const fn face(self) -> zatex::bundled::Face {
+        match self {
+            Self::Fira => zatex::bundled::Face::Fira,
+            Self::StixTwo => zatex::bundled::Face::StixTwo,
+            Self::ComputerModern => zatex::bundled::Face::ComputerModern,
+            Self::Libertinus => zatex::bundled::Face::Libertinus,
+            Self::Pagella => zatex::bundled::Face::Pagella,
+            Self::Euler => zatex::bundled::Face::Euler,
+        }
+    }
+}
+
+impl Serialize for MathFont {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// A face this build doesn't know (written by a newer one) reads as the
+/// default rather than failing the whole settings file.
+impl<'de> Deserialize<'de> for MathFont {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::ALL
+            .into_iter()
+            .find(|font| stored == font.key())
+            .unwrap_or_default())
+    }
+}
+
+/// Markdown math size as a percent of the text around it.
+pub const MATH_SIZE_DEFAULT: u16 = 100;
+pub const MATH_SIZE_MIN: u16 = 75;
+pub const MATH_SIZE_MAX: u16 = 200;
+
+/// A stored math size: any number rounds and clamps into range; anything
+/// else (`"big"`, `null`, an object) reads as the default. Like an unknown
+/// [`MathFont`], a bad value never fails the rest of the settings file.
+fn deserialize_math_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u16, D::Error> {
+    let stored = serde_json::Value::deserialize(deserializer)?;
+    Ok(stored
+        .as_f64()
+        .filter(|size| size.is_finite())
+        .map_or(MATH_SIZE_DEFAULT, |size| {
+            // In range, the cast is exact.
+            size.round()
+                .clamp(f64::from(MATH_SIZE_MIN), f64::from(MATH_SIZE_MAX)) as u16
+        }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,21 +424,75 @@ pub enum SavePolicy {
     Immediate,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PullRequestDestination {
     #[default]
     Native,
+    /// A Browser tab beside the conversation. Without one on screen, the
+    /// pull request opens in the default browser.
+    Browser,
     External,
 }
 
 impl PullRequestDestination {
-    pub const ALL: [Self; 2] = [Self::Native, Self::External];
+    pub const ALL: [Self; 3] = [Self::Native, Self::Browser, Self::External];
+
+    /// The name stored in the settings file.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Browser => "browser",
+            Self::External => "external",
+        }
+    }
+
+    /// The value written to the legacy `pullRequestDestination` key. Builds
+    /// up to v0.2.122 read only that key and reset every UI setting on a
+    /// name they don't know, so it never holds `browser`: an in-app browser
+    /// pick reads there as the view, the closest destination they have.
+    const fn legacy_key(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Native | Self::Browser => "native",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Pull request view",
+            Self::Browser => "In-app browser",
             Self::External => "Default browser",
         }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Native => {
+                "Inspect them in Godspeed, beside the conversation or the Pull requests board."
+            }
+            Self::Browser => {
+                "Open them in a Browser tab beside the conversation, or in the default browser when none is shown."
+            }
+            Self::External => "Open them in the default browser.",
+        }
+    }
+}
+
+impl Serialize for PullRequestDestination {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// A destination this build doesn't know (written by a newer one) reads as
+/// the default rather than failing the whole settings file.
+impl<'de> Deserialize<'de> for PullRequestDestination {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::ALL
+            .into_iter()
+            .find(|destination| stored == destination.key())
+            .unwrap_or_default())
     }
 }
 
@@ -327,6 +510,9 @@ pub struct SettingsStore {
     /// the persisted revision, this advances only when the global Fit choice
     /// changes, including a change back to its previous value.
     code_fences_generation: u64,
+    /// The same token for how Markdown math renders (on or off, face and
+    /// size).
+    math_generation: u64,
     save_task: Option<Task<()>>,
 }
 
@@ -352,6 +538,12 @@ impl SettingsStore {
         if self.current.code_fences_fit_content != before.code_fences_fit_content {
             self.code_fences_generation = self.code_fences_generation.wrapping_add(1);
         }
+        if self.current.render_math != before.render_math
+            || self.current.math_font != before.math_font
+            || self.current.math_size != before.math_size
+        {
+            self.math_generation = self.math_generation.wrapping_add(1);
+        }
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -360,12 +552,14 @@ impl SettingsStore {
 pub fn init(settings: UiSettings, data_dir: impl Into<PathBuf>, cx: &mut App) {
     let data_dir = data_dir.into();
     crate::dictation::init(data_dir.clone(), cx);
+    crate::composer::prompt_stash::init(data_dir.clone(), cx);
     cx.set_global(SettingsStore {
         current: settings,
         data_dir: data_dir.into(),
         revision: 0,
         saved_revision: 0,
         code_fences_generation: 0,
+        math_generation: 0,
         save_task: None,
     });
 }
@@ -378,6 +572,12 @@ pub fn current(cx: &App) -> UiSettings {
 }
 
 /// Read the picker preference without cloning the full settings for each model row.
+/// Settings → General "Conductor (preview)".
+pub fn conductor_preview(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .is_some_and(|store| store.current.conductor_preview)
+}
+
 pub fn compact_model_picker(cx: &App) -> bool {
     cx.try_global::<SettingsStore>()
         .is_some_and(|store| store.current.compact_model_picker)
@@ -388,6 +588,19 @@ pub fn default_access_mode(cx: &App) -> zeron_proto::AccessMode {
     cx.try_global::<SettingsStore>()
         .map(|store| store.current.default_access_mode)
         .unwrap_or_default()
+}
+
+/// Read on every wheel notch, so without cloning the settings. Without a
+/// store (not the app) wheel input is left alone.
+pub fn smooth_scrolling(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .is_some_and(|store| store.current.smooth_scrolling)
+}
+
+pub fn set_smooth_scrolling(enabled: bool, cx: &mut App) {
+    update(SavePolicy::Immediate, cx, |settings| {
+        settings.smooth_scrolling = enabled;
+    });
 }
 
 /// Copy a selected image into Godspeed's device-local data directory and make it
@@ -598,9 +811,93 @@ pub fn transcript_compact_mode(cx: &App) -> bool {
         .unwrap_or_default()
 }
 
+/// Read without cloning the settings: the Dock driver asks on every store
+/// change.
+pub fn animated_dock_icon(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .is_none_or(|store| store.current.animated_dock_icon)
+}
+
+pub fn set_animated_dock_icon(enabled: bool, cx: &mut App) {
+    update(SavePolicy::Immediate, cx, |settings| {
+        settings.animated_dock_icon = enabled;
+    });
+}
+
+/// Read without cloning the settings, like [`animated_dock_icon`].
+pub fn dock_badge(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .is_none_or(|store| store.current.dock_badge)
+}
+
+pub fn set_dock_badge(enabled: bool, cx: &mut App) {
+    update(SavePolicy::Immediate, cx, |settings| {
+        settings.dock_badge = enabled;
+    });
+}
+
+/// Receipts after finished turns. Polled by transcripts during render like
+/// [`transcript_compact_mode`].
+pub fn show_receipts(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .is_none_or(|store| store.current.show_receipts)
+}
+
+pub fn set_show_receipts(enabled: bool, cx: &mut App) {
+    if update(SavePolicy::Immediate, cx, |settings| {
+        settings.show_receipts = enabled;
+    }) {
+        cx.refresh_windows();
+    }
+}
+
 pub fn set_transcript_compact_mode(enabled: bool, cx: &mut App) {
     if update(SavePolicy::Immediate, cx, |settings| {
         settings.transcript_compact_mode = enabled;
+    }) {
+        cx.refresh_windows();
+    }
+}
+
+/// How Markdown surfaces set math, read each render without cloning the
+/// settings.
+pub fn math_style(cx: &App) -> crate::markdown::math::MathStyle {
+    cx.try_global::<SettingsStore>()
+        .map(|store| crate::markdown::math::MathStyle {
+            enabled: store.current.render_math,
+            face: store.current.math_font.face(),
+            size: store.current.math_size,
+        })
+        .unwrap_or_default()
+}
+
+/// Monotonic id of [`math_style`]: Markdown surfaces that keep measured row
+/// heights compare it during render and remeasure when it moves.
+pub fn math_generation(cx: &App) -> u64 {
+    cx.try_global::<SettingsStore>()
+        .map(|store| store.math_generation)
+        .unwrap_or_default()
+}
+
+pub fn set_render_math(enabled: bool, cx: &mut App) {
+    if update(SavePolicy::Immediate, cx, |settings| {
+        settings.render_math = enabled;
+    }) {
+        cx.refresh_windows();
+    }
+}
+
+pub fn set_math_font(font: MathFont, cx: &mut App) {
+    if update(SavePolicy::Immediate, cx, |settings| {
+        settings.math_font = font;
+    }) {
+        cx.refresh_windows();
+    }
+}
+
+pub fn set_math_size(size: u16, cx: &mut App) {
+    if update(SavePolicy::Immediate, cx, |settings| {
+        settings.math_size = size;
     }) {
         cx.refresh_windows();
     }
@@ -806,7 +1103,7 @@ impl SkillCompletionSettings {
     }
 }
 
-pub const SKILL_COMPLETION_HARNESSES: [(zeron_proto::HarnessId, &str); 10] = [
+pub const SKILL_COMPLETION_HARNESSES: [(zeron_proto::HarnessId, &str); 11] = [
     (zeron_proto::HarnessId::Antigravity, "Antigravity"),
     (zeron_proto::HarnessId::ClaudeCode, "Claude Code"),
     (zeron_proto::HarnessId::Codex, "Codex"),
@@ -814,6 +1111,7 @@ pub const SKILL_COMPLETION_HARNESSES: [(zeron_proto::HarnessId, &str); 10] = [
     (zeron_proto::HarnessId::Devin, "Devin"),
     (zeron_proto::HarnessId::Grok, "Grok"),
     (zeron_proto::HarnessId::Hermes, "Hermes"),
+    (zeron_proto::HarnessId::Fx, "fx"),
     (zeron_proto::HarnessId::Muse, "Muse Code"),
     (zeron_proto::HarnessId::Pi, "Pi"),
     (zeron_proto::HarnessId::Opencode, "OpenCode"),
@@ -861,6 +1159,10 @@ pub struct UiSettings {
     pub sidebar_show_project_filter: bool,
     /// The Archived accordion below the active session list.
     pub sidebar_show_archived: bool,
+    /// The Zoomies section at the top of the sidebar's list.
+    pub sidebar_show_zoomies: bool,
+    /// Whether that section is expanded.
+    pub sidebar_zoomies_open: bool,
     /// The sidebar's "Star on GitHub" banner was dismissed (its close button
     /// or following the link). Device-local; never shown again once set.
     pub github_star_banner_dismissed: bool,
@@ -940,6 +1242,12 @@ pub struct UiSettings {
     /// Whether bare Escape stops the active agent after contextual consumers
     /// decline it. Device-local and opt-in.
     pub escape_stops_active_agent: bool,
+    /// Settings → General "Conductor (preview)": shows the sidebar
+    /// Conductor section and its commands. Off by default.
+    pub conductor_preview: bool,
+    /// Settings → General "Check for updates automatically": scheduled
+    /// release checks, background download and install-on-quit. On by default.
+    pub auto_update_enabled: bool,
     /// The Settings section last viewed. ⌘, / Ctrl+,, the footer gear and the
     /// palette reopen it; links naming a section replace it. Files without
     /// it, or with a name this build does not know, open on General.
@@ -974,17 +1282,34 @@ pub struct UiSettings {
     /// Agent-sent Markdown fences: wrap long lines to the chat width instead
     /// of exposing their horizontal scroll plane.
     pub code_fences_fit_content: bool,
+    /// Typeset LaTeX math in Markdown. Off shows its source as code.
+    pub render_math: bool,
+    /// The bundled face typeset math is set in.
+    pub math_font: MathFont,
+    /// Typeset math size, as a percent of the text around it. Read
+    /// tolerantly ([`deserialize_math_size`]).
+    #[serde(deserialize_with = "deserialize_math_size")]
+    pub math_size: u16,
     /// Maximum message and docked composer surface width in logical pixels.
     /// The centered new-chat composer keeps its own width.
     pub transcript_width: f32,
     /// Open a normal web-link activation in the session Browser. Explicit
     /// context-menu actions remain available regardless of this preference.
+    /// Off, pull request links leave Godspeed too; on, they open where
+    /// [`Self::pull_request_destination`] says.
     pub open_web_links_in_zeron: bool,
     /// Compact transcript: a turn's working steps (thinking, tool calls, and
     /// the narration between them) fold into one collapsed accordion, so only
     /// the reply text stays visible.
     pub transcript_compact_mode: bool,
-    /// Destination shared by PR badges and the pull-request board.
+    /// A finished turn ends with its receipt (a one-line summary that opens
+    /// into the full slip).
+    pub show_receipts: bool,
+    /// Destination shared by PR badges, the pull-request board, and pull
+    /// request links in messages while [`Self::open_web_links_in_zeron`] is on.
+    /// Stored as `pullRequestOpenIn`; [`Self::save`] also writes the legacy
+    /// `pullRequestDestination` for older builds sharing this file.
+    #[serde(rename = "pullRequestOpenIn")]
     pub pull_request_destination: PullRequestDestination,
     /// Last explicitly selected PR scope, restored when no project is selected.
     pub last_pull_request_repository: Option<String>,
@@ -1022,6 +1347,13 @@ pub struct UiSettings {
     pub reduce_motion: crate::motion::ReduceMotion,
     /// Also snap animations while the main window is not focused.
     pub pause_animations_in_background: bool,
+    /// The speedster mascot replaces the Dock icon and mirrors agent activity.
+    pub animated_dock_icon: bool,
+    /// The Dock icon wears a badge with how many chats are waiting on you.
+    pub dock_badge: bool,
+    /// Mouse-wheel notches glide instead of jumping (`smooth_scroll`).
+    /// Trackpads already scroll smoothly; reduced motion overrides.
+    pub smooth_scrolling: bool,
     /// Stable native Codex voice id only; devices and microphone state are never persisted.
     #[serde(default)]
     pub codex_voice: Option<String>,
@@ -1053,6 +1385,8 @@ impl Default for UiSettings {
             sidebar_show_pull_request: true,
             sidebar_show_project_filter: true,
             sidebar_show_archived: true,
+            sidebar_show_zoomies: true,
+            sidebar_zoomies_open: true,
             github_star_banner_dismissed: false,
             chat_import_prompt_dismissed: false,
             last_space_id: None,
@@ -1078,6 +1412,8 @@ impl Default for UiSettings {
             terminal_open: false,
             keymap: KeymapConfig::default(),
             escape_stops_active_agent: false,
+            conductor_preview: false,
+            auto_update_enabled: true,
             settings_section: crate::shell::SettingsSection::default(),
             composer_send_behavior: ComposerSendBehavior::default(),
             skills_in_slash_menu: false,
@@ -1102,9 +1438,13 @@ impl Default for UiSettings {
             diff_split: false,
             diff_wrap: false,
             code_fences_fit_content: false,
+            render_math: true,
+            math_font: MathFont::Fira,
+            math_size: MATH_SIZE_DEFAULT,
             transcript_width: TRANSCRIPT_WIDTH_DEFAULT,
             open_web_links_in_zeron: true,
             transcript_compact_mode: false,
+            show_receipts: true,
             pull_request_destination: PullRequestDestination::Native,
             last_pull_request_repository: None,
             last_pull_request_device: None,
@@ -1125,6 +1465,9 @@ impl Default for UiSettings {
             new_thread_background_effect: NewThreadBackgroundEffect::None,
             reduce_motion: crate::motion::ReduceMotion::System,
             pause_animations_in_background: false,
+            animated_dock_icon: true,
+            dock_badge: true,
+            smooth_scrolling: true,
             codex_voice: None,
             codex_voice_device: None,
             legacy_accent_color: None,
@@ -1172,16 +1515,26 @@ pub enum ShortcutId {
     ToggleTerminal,
     NewSession,
     NewProject,
+    OpenProjectPicker,
     OpenModelPicker,
     CycleAccessMode,
+    IncreaseEffort,
+    DecreaseEffort,
     NextSession,
     PrevSession,
     ArchiveSession,
+    SettleSession,
+    NavigateBack,
+    NavigateForward,
+    ToggleDiffPane,
+    ReopenClosedTab,
+    MissionControl,
+    StashPrompt,
     JumpSession(usize),
 }
 
 impl ShortcutId {
-    pub const ALL: [ShortcutId; 16 + JUMP_SLOTS] = [
+    pub const ALL: [ShortcutId; 26 + JUMP_SLOTS] = [
         ShortcutId::ToggleDictation,
         ShortcutId::CaptureAppshot,
         ShortcutId::RandomWallpaper,
@@ -1193,11 +1546,21 @@ impl ShortcutId {
         ShortcutId::ToggleTerminal,
         ShortcutId::NewSession,
         ShortcutId::NewProject,
+        ShortcutId::OpenProjectPicker,
         ShortcutId::OpenModelPicker,
         ShortcutId::CycleAccessMode,
+        ShortcutId::IncreaseEffort,
+        ShortcutId::DecreaseEffort,
         ShortcutId::NextSession,
         ShortcutId::PrevSession,
         ShortcutId::ArchiveSession,
+        ShortcutId::SettleSession,
+        ShortcutId::NavigateBack,
+        ShortcutId::NavigateForward,
+        ShortcutId::ToggleDiffPane,
+        ShortcutId::ReopenClosedTab,
+        ShortcutId::MissionControl,
+        ShortcutId::StashPrompt,
         ShortcutId::JumpSession(0),
         ShortcutId::JumpSession(1),
         ShortcutId::JumpSession(2),
@@ -1227,11 +1590,21 @@ impl ShortcutId {
             ShortcutId::ToggleTerminal => "Toggle terminal",
             ShortcutId::NewSession => "New session",
             ShortcutId::NewProject => "New project",
+            ShortcutId::OpenProjectPicker => "Open project picker",
             ShortcutId::OpenModelPicker => "Open model picker",
             ShortcutId::CycleAccessMode => "Cycle access mode",
+            ShortcutId::IncreaseEffort => "Increase effort",
+            ShortcutId::DecreaseEffort => "Decrease effort",
             ShortcutId::NextSession => "Next session or right pane tab",
             ShortcutId::PrevSession => "Previous session or right pane tab",
             ShortcutId::ArchiveSession => "Archive session",
+            ShortcutId::SettleSession => "Settle session",
+            ShortcutId::NavigateBack => "Go back",
+            ShortcutId::NavigateForward => "Go forward",
+            ShortcutId::ToggleDiffPane => "Toggle changes pane",
+            ShortcutId::ReopenClosedTab => "Reopen closed tab",
+            ShortcutId::MissionControl => "Open Mission Control",
+            ShortcutId::StashPrompt => "Stash prompt",
             ShortcutId::JumpSession(slot) => JUMP_LABELS.get(slot).copied().unwrap_or(""),
         }
     }
@@ -1257,10 +1630,14 @@ impl ShortcutId {
             ShortcutId::ToggleTerminal => "mod-j",
             ShortcutId::NewSession => "mod-n",
             ShortcutId::NewProject => "mod-shift-n",
+            ShortcutId::OpenProjectPicker => "mod-p",
             ShortcutId::OpenModelPicker => "mod-/",
             // M for mode. Shift+Tab (Claude Code's own cycle key) moves
             // focus backwards in Godspeed's menus and forms.
             ShortcutId::CycleAccessMode => "mod-shift-m",
+            // The > and < keys.
+            ShortcutId::IncreaseEffort => "mod-shift-.",
+            ShortcutId::DecreaseEffort => "mod-shift-,",
             // Ctrl+Tab on every platform — but spelled the way THAT platform's
             // recorder spells ctrl (see `combo_from_keystroke`). Off macOS
             // ctrl IS the primary and stores as "mod"; on macOS it is its own
@@ -1279,8 +1656,28 @@ impl ShortcutId {
             // Mod+A is the composer's Select all, so archiving takes the
             // shifted combo.
             ShortcutId::ArchiveSession => "mod-shift-a",
+            ShortcutId::SettleSession => "mod-shift-d",
+            ShortcutId::NavigateBack => "mod-[",
+            ShortcutId::NavigateForward => "mod-]",
+            ShortcutId::ToggleDiffPane => "mod-shift-g",
+            ShortcutId::ReopenClosedTab => "mod-shift-t",
+            ShortcutId::MissionControl => "mod-shift-k",
+            // Shares Save file's key: see `shares_combo`.
+            ShortcutId::StashPrompt => "mod-s",
             ShortcutId::JumpSession(slot) => JUMP_DEFAULTS.get(slot).copied().unwrap_or(""),
         }
+    }
+
+    /// Whether `self` and `other` may hold the same combo. The prompt stash
+    /// only acts in the message composer and Save file only on an open
+    /// file's document, so one key serves both, as Cmd+S does in T3 Code; a
+    /// stash with nothing to stash passes the key on to Save file.
+    pub fn shares_combo(self, other: ShortcutId) -> bool {
+        matches!(
+            (self, other),
+            (ShortcutId::StashPrompt, ShortcutId::SaveFile)
+                | (ShortcutId::SaveFile, ShortcutId::StashPrompt)
+        )
     }
 
     /// The sidebar row this id jumps to, if it is a jump shortcut.
@@ -1309,16 +1706,31 @@ pub struct KeymapConfig {
     pub toggle_terminal: String,
     pub new_session: String,
     pub new_project: String,
+    pub open_project_picker: String,
     pub open_model_picker: String,
     pub cycle_access_mode: String,
+    pub increase_effort: String,
+    pub decrease_effort: String,
     pub next_session: String,
     pub prev_session: String,
     pub archive_session: String,
+    pub settle_session: String,
+    pub navigate_back: String,
+    pub navigate_forward: String,
+    pub toggle_diff_pane: String,
+    pub reopen_closed_tab: String,
+    pub mission_control: String,
+    pub stash_prompt: String,
     /// One combo per jump slot, in slot order. A list rather than nine fields:
     /// [`UiSettings::load`] discards the WHOLE file on a parse error, so a
     /// fixed-length array would let one malformed entry reset every unrelated
     /// setting. [`Self::healed`] restores the length instead.
     pub jump_session: Vec<String>,
+    /// Whether custom combos are stored in US keys, as every map this version
+    /// writes is. Older maps kept them as the recording layout typed them;
+    /// [`Self::adopt_layout_neutral`] converts those once. Absent means older.
+    #[serde(default)]
+    pub layout_neutral: bool,
 }
 
 /// Stable key for device-local preferences that belong to one workspace
@@ -1376,12 +1788,23 @@ impl Default for KeymapConfig {
             toggle_terminal: ShortcutId::ToggleTerminal.default_combo().into(),
             new_session: ShortcutId::NewSession.default_combo().into(),
             new_project: ShortcutId::NewProject.default_combo().into(),
+            open_project_picker: ShortcutId::OpenProjectPicker.default_combo().into(),
             open_model_picker: ShortcutId::OpenModelPicker.default_combo().into(),
             cycle_access_mode: ShortcutId::CycleAccessMode.default_combo().into(),
+            increase_effort: ShortcutId::IncreaseEffort.default_combo().into(),
+            decrease_effort: ShortcutId::DecreaseEffort.default_combo().into(),
             next_session: ShortcutId::NextSession.default_combo().into(),
             prev_session: ShortcutId::PrevSession.default_combo().into(),
             archive_session: ShortcutId::ArchiveSession.default_combo().into(),
+            settle_session: ShortcutId::SettleSession.default_combo().into(),
+            navigate_back: ShortcutId::NavigateBack.default_combo().into(),
+            navigate_forward: ShortcutId::NavigateForward.default_combo().into(),
+            toggle_diff_pane: ShortcutId::ToggleDiffPane.default_combo().into(),
+            reopen_closed_tab: ShortcutId::ReopenClosedTab.default_combo().into(),
+            mission_control: ShortcutId::MissionControl.default_combo().into(),
+            stash_prompt: ShortcutId::StashPrompt.default_combo().into(),
             jump_session: JUMP_DEFAULTS.iter().map(|c| (*c).to_string()).collect(),
+            layout_neutral: true,
         }
     }
 }
@@ -1400,11 +1823,21 @@ impl KeymapConfig {
             ShortcutId::ToggleTerminal => &self.toggle_terminal,
             ShortcutId::NewSession => &self.new_session,
             ShortcutId::NewProject => &self.new_project,
+            ShortcutId::OpenProjectPicker => &self.open_project_picker,
             ShortcutId::OpenModelPicker => &self.open_model_picker,
             ShortcutId::CycleAccessMode => &self.cycle_access_mode,
+            ShortcutId::IncreaseEffort => &self.increase_effort,
+            ShortcutId::DecreaseEffort => &self.decrease_effort,
             ShortcutId::NextSession => &self.next_session,
             ShortcutId::PrevSession => &self.prev_session,
             ShortcutId::ArchiveSession => &self.archive_session,
+            ShortcutId::SettleSession => &self.settle_session,
+            ShortcutId::NavigateBack => &self.navigate_back,
+            ShortcutId::NavigateForward => &self.navigate_forward,
+            ShortcutId::ToggleDiffPane => &self.toggle_diff_pane,
+            ShortcutId::ReopenClosedTab => &self.reopen_closed_tab,
+            ShortcutId::MissionControl => &self.mission_control,
+            ShortcutId::StashPrompt => &self.stash_prompt,
             ShortcutId::JumpSession(slot) => self
                 .jump_session
                 .get(slot)
@@ -1426,11 +1859,21 @@ impl KeymapConfig {
             ShortcutId::ToggleTerminal => self.toggle_terminal = combo,
             ShortcutId::NewSession => self.new_session = combo,
             ShortcutId::NewProject => self.new_project = combo,
+            ShortcutId::OpenProjectPicker => self.open_project_picker = combo,
             ShortcutId::OpenModelPicker => self.open_model_picker = combo,
             ShortcutId::CycleAccessMode => self.cycle_access_mode = combo,
+            ShortcutId::IncreaseEffort => self.increase_effort = combo,
+            ShortcutId::DecreaseEffort => self.decrease_effort = combo,
             ShortcutId::NextSession => self.next_session = combo,
             ShortcutId::PrevSession => self.prev_session = combo,
             ShortcutId::ArchiveSession => self.archive_session = combo,
+            ShortcutId::SettleSession => self.settle_session = combo,
+            ShortcutId::NavigateBack => self.navigate_back = combo,
+            ShortcutId::NavigateForward => self.navigate_forward = combo,
+            ShortcutId::ToggleDiffPane => self.toggle_diff_pane = combo,
+            ShortcutId::ReopenClosedTab => self.reopen_closed_tab = combo,
+            ShortcutId::MissionControl => self.mission_control = combo,
+            ShortcutId::StashPrompt => self.stash_prompt = combo,
             ShortcutId::JumpSession(slot) => {
                 if slot < JUMP_SLOTS {
                     if self.jump_session.len() < JUMP_SLOTS {
@@ -1454,6 +1897,39 @@ impl KeymapConfig {
         while self.jump_session.len() < JUMP_SLOTS {
             self.jump_session
                 .push(JUMP_DEFAULTS[self.jump_session.len()].to_string());
+        }
+    }
+
+    /// Convert an older map's custom combos, kept as the recording layout
+    /// typed them (AZERTY "mod-&" for its ⌘1 key), to the US keys stored now
+    /// ("mod-1"), taking the active layout as the one that recorded them.
+    /// Defaults are US keys already. A custom chord keeps its key: a default
+    /// that now lands on it yields and arrives unbound, as a default added
+    /// after the file was written does in [`UiSettings::load`]. Runs once.
+    pub fn adopt_layout_neutral(&mut self, equivalents: &KeyEquivalents) {
+        if std::mem::replace(&mut self.layout_neutral, true) {
+            return;
+        }
+        let mut converted = Vec::new();
+        for id in ShortcutId::ALL {
+            let combo = self.get(id);
+            if combo.is_empty() || combo == id.default_combo() {
+                continue;
+            }
+            if let Some(us) = canonical_combo(combo, equivalents).filter(|us| us != combo) {
+                self.set(id, us.clone());
+                converted.push((id, us));
+            }
+        }
+        for id in ShortcutId::ALL {
+            let combo = self.get(id);
+            if combo == id.default_combo()
+                && converted
+                    .iter()
+                    .any(|(owner, us)| *owner != id && us == combo)
+            {
+                self.set(id, String::new());
+            }
         }
     }
 
@@ -1531,9 +2007,12 @@ pub fn conflicted_shortcuts(keymap: &KeymapConfig) -> Vec<ShortcutId> {
             let combo = keymap.get(id);
             id.available()
                 && !combo.is_empty()
-                && ShortcutId::ALL
-                    .into_iter()
-                    .any(|other| other.available() && other != id && keymap.get(other) == combo)
+                && ShortcutId::ALL.into_iter().any(|other| {
+                    other.available()
+                        && other != id
+                        && !id.shares_combo(other)
+                        && keymap.get(other) == combo
+                })
         })
         .collect()
 }
@@ -1589,9 +2068,156 @@ pub fn platform_combo_on(mac: bool, combo: &str) -> String {
         .join("-")
 }
 
-/// Human-readable combo for the shortcuts table ("mod-s" → "Cmd+S"/"Ctrl+S").
+/// Where the active keyboard layout puts shortcut keys: the US key a combo
+/// is written with → the key that layout types in its place. This is
+/// Apple's own relocation — an AZERTY Mac reaches ⌘1 as ⌘&, ⌘/ as ⌘: and
+/// ⌘[ as ⌘^ — which gpui ships as `get_key_equivalents` but applies only to
+/// bindings loaded with it. Empty on US layouts and off macOS.
+pub type KeyEquivalents = HashMap<char, char>;
+
+/// The active layout's [`KeyEquivalents`].
+pub fn key_equivalents(cx: &App) -> KeyEquivalents {
+    gpui::PlatformKeyboardMapper::get_key_equivalents(cx.keyboard_mapper().as_ref())
+        .map(|table| table.iter().map(|(&us, &here)| (us, here)).collect())
+        .unwrap_or_default()
+}
+
+thread_local! {
+    /// The table the keymap was last bound against, so displayed combos
+    /// name the key to press ([`display_combo`], [`badge_combo`]).
+    static BOUND_KEY_EQUIVALENTS: RefCell<KeyEquivalents> = RefCell::default();
+}
+
+/// Called by `shell::apply_keymap` with the table it just bound against.
+pub(crate) fn set_bound_key_equivalents(equivalents: KeyEquivalents) {
+    BOUND_KEY_EQUIVALENTS.set(equivalents);
+}
+
+/// The key `equivalents` puts in place of the US `key` — gpui's
+/// `MacKeyboardMapper::map_key_equivalent`, for Godspeed's own strings. Named
+/// keys ("tab", "f5") and characters the layout keeps pass through.
+pub fn localize_key<'a>(key: &'a str, equivalents: &KeyEquivalents) -> Cow<'a, str> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(us), None) => equivalents
+            .get(&us)
+            .map_or(Cow::Borrowed(key), |here| Cow::Owned(here.to_string())),
+        _ => Cow::Borrowed(key),
+    }
+}
+
+/// The US key a combo stores for a key this layout reported: the inverse of
+/// [`localize_key`], so a recorded chord keeps the spelling its default uses
+/// (AZERTY ⌘& records as "mod-1") and conflict checks on stored combos still
+/// see one chord per key. `None` when the layout relocates `key` itself and
+/// nothing lands on it — AZERTY's @ key — since no stored combo reaches it.
+/// Two US keys sharing one target (Icelandic ] and }) resolve to the lower.
+pub fn canonical_key(key: &str, equivalents: &KeyEquivalents) -> Option<String> {
+    let mut chars = key.chars();
+    let (Some(here), None) = (chars.next(), chars.next()) else {
+        return Some(key.to_string());
+    };
+    if let Some(us) = equivalents
+        .iter()
+        .filter(|&(_, &target)| target == here)
+        .map(|(&us, _)| us)
+        .min()
+    {
+        return Some(us.to_string());
+    }
+    (!equivalents.contains_key(&here)).then(|| key.to_string())
+}
+
+/// Split a combo into its modifier prefix and key: ("mod-shift-", "/").
+fn split_combo(combo: &str) -> (&str, &str) {
+    // "-" is a key too: "mod--" is Mod+Minus.
+    let key_start = if combo.ends_with('-') {
+        combo.len() - 1
+    } else {
+        combo.rfind('-').map_or(0, |ix| ix + 1)
+    };
+    combo.split_at(key_start)
+}
+
+/// `combo` with its key localized ("mod-/" → "mod-:" on AZERTY), in either
+/// the stored ("mod-…") or the bindable ("cmd-…") spelling.
+pub fn localize_combo(combo: &str, equivalents: &KeyEquivalents) -> String {
+    let (modifiers, key) = split_combo(combo);
+    format!("{modifiers}{}", localize_key(key, equivalents))
+}
+
+/// The inverse of [`localize_combo`] (see [`canonical_key`]).
+pub fn canonical_combo(combo: &str, equivalents: &KeyEquivalents) -> Option<String> {
+    let (modifiers, key) = split_combo(combo);
+    canonical_key(key, equivalents).map(|key| format!("{modifiers}{key}"))
+}
+
+/// macOS French (AZERTY), as gpui_macos `keyboard.rs` lists it for
+/// `com.apple.keylayout.French` — the test platform has no layout table.
+#[cfg(test)]
+pub(crate) fn azerty_key_equivalents() -> KeyEquivalents {
+    [
+        ('!', '1'),
+        ('"', '%'),
+        ('#', '3'),
+        ('$', '4'),
+        ('%', '5'),
+        ('&', '7'),
+        ('(', '9'),
+        (')', '0'),
+        ('*', '8'),
+        ('.', ';'),
+        ('/', ':'),
+        ('0', 'à'),
+        ('1', '&'),
+        ('2', 'é'),
+        ('3', '"'),
+        ('4', '\''),
+        ('5', '('),
+        ('6', '§'),
+        ('7', 'è'),
+        ('8', '!'),
+        ('9', 'ç'),
+        (':', '°'),
+        (';', ')'),
+        ('<', '.'),
+        ('>', '/'),
+        ('@', '2'),
+        ('[', '^'),
+        ('\'', 'ù'),
+        ('\\', '`'),
+        (']', '$'),
+        ('^', '6'),
+        ('`', '<'),
+        ('{', '¨'),
+        ('|', '£'),
+        ('}', '*'),
+        ('~', '>'),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// `combo` as the bound layout types it: what the user has to press.
+fn bound_combo(combo: &str) -> String {
+    BOUND_KEY_EQUIVALENTS.with_borrow(|equivalents| localize_combo(combo, equivalents))
+}
+
+/// [`bound_combo`] for a bare key, for hints that spell their own modifiers.
+pub fn bound_key(key: &str) -> String {
+    BOUND_KEY_EQUIVALENTS.with_borrow(|equivalents| localize_key(key, equivalents).into_owned())
+}
+
+/// The stored (US-key) spelling of a chord read outside gpui's keymap, by
+/// the table the keymap is bound to (see [`canonical_combo`]).
+pub fn bound_canonical_combo(combo: &str) -> Option<String> {
+    BOUND_KEY_EQUIVALENTS.with_borrow(|equivalents| canonical_combo(combo, equivalents))
+}
+
+/// Human-readable combo for the shortcuts table ("mod-s" → "Cmd+S"/"Ctrl+S"),
+/// naming the key the active layout types for it.
 pub fn display_combo(combo: &str) -> String {
-    display_combo_on(cfg!(target_os = "macos"), combo)
+    display_combo_on(cfg!(target_os = "macos"), &bound_combo(combo))
 }
 
 /// [`display_combo`] for an explicit platform (see [`combo_from_keystroke_on`]).
@@ -1602,24 +2228,30 @@ pub fn display_combo_on(mac: bool, combo: &str) -> String {
             "mod" => if mac { "Cmd" } else { "Ctrl" }.to_string(),
             "alt" => if mac { "Opt" } else { "Alt" }.to_string(),
             "shift" => "Shift".to_string(),
-            other => {
-                let mut chars = other.chars();
-                match chars.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    None => String::new(),
-                }
-            }
+            other => key_label(other),
         })
         .collect::<Vec<_>>()
         .join("+")
+}
+
+/// A key as its keycap prints it: ASCII capitalized ("a" → "A", "tab" →
+/// "Tab"), a layout's own letters as typed — AZERTY's ⌘2 key is é, and "É"
+/// would read as Shift+é.
+fn key_label(key: &str) -> String {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// Compact combo for badge surfaces (the sidebar jump hints): macOS spells
 /// the modifiers as their key glyphs in canonical ⌃⌥⇧⌘ order and drops the
 /// separators ("⌘1", "⇧⌘A") — the form the model picker's ⌘N chips already
 /// use — while other platforms keep the textual [`display_combo`] ("Ctrl+1").
+/// Like [`display_combo`], the key is the one the active layout types.
 pub fn badge_combo(combo: &str) -> String {
-    badge_combo_on(cfg!(target_os = "macos"), combo)
+    badge_combo_on(cfg!(target_os = "macos"), &bound_combo(combo))
 }
 
 /// [`badge_combo`] for an explicit platform (see [`combo_from_keystroke_on`]).
@@ -1637,11 +2269,7 @@ pub fn badge_combo_on(mac: bool, combo: &str) -> String {
     {
         out.push(glyph);
     }
-    let mut chars = key.chars();
-    if let Some(first) = chars.next() {
-        out.extend(first.to_uppercase());
-        out.push_str(chars.as_str());
-    }
+    out.push_str(&key_label(key));
     out
 }
 
@@ -1719,6 +2347,8 @@ impl UiSettings {
             sidebar_show_pull_request,
             sidebar_show_project_filter,
             sidebar_show_archived,
+            sidebar_show_zoomies,
+            sidebar_zoomies_open,
             github_star_banner_dismissed,
             chat_import_prompt_dismissed,
             last_space_id,
@@ -1747,6 +2377,8 @@ impl UiSettings {
             appshot_sound_enabled,
             appshot_destination,
             escape_stops_active_agent,
+            conductor_preview,
+            auto_update_enabled,
             settings_section,
             appearance,
             git_history_columns,
@@ -1763,9 +2395,13 @@ impl UiSettings {
             diff_split,
             diff_wrap,
             code_fences_fit_content,
+            render_math,
+            math_font,
+            math_size,
             transcript_width,
             open_web_links_in_zeron,
             transcript_compact_mode,
+            show_receipts,
             files_autosave_enabled,
             files_autosave_delay_ms,
             files_word_wrap,
@@ -1782,6 +2418,9 @@ impl UiSettings {
             new_thread_background_effect,
             reduce_motion,
             pause_animations_in_background,
+            animated_dock_icon,
+            dock_badge,
+            smooth_scrolling,
             codex_voice,
             codex_voice_device,
             legacy_accent_color,
@@ -1826,6 +2465,7 @@ impl UiSettings {
         self.files_autosave_delay_ms = self
             .files_autosave_delay_ms
             .clamp(FILES_AUTOSAVE_DELAY_MIN_MS, FILES_AUTOSAVE_DELAY_MAX_MS);
+        self.math_size = self.math_size.clamp(MATH_SIZE_MIN, MATH_SIZE_MAX);
         self.terminal_font_size = clamp_or(
             self.terminal_font_size,
             crate::typography::FONT_SIZE_MIN,
@@ -1866,6 +2506,11 @@ impl UiSettings {
                         // size; it now drives every code surface.
                         if let Some(legacy) = settings.remove("filesEditorFontSize") {
                             settings.entry("codeFontSize").or_insert(legacy);
+                        }
+                        // A file an older build wrote last holds only the
+                        // legacy destination key (see `save`).
+                        if let Some(legacy) = settings.remove("pullRequestDestination") {
+                            settings.entry("pullRequestOpenIn").or_insert(legacy);
                         }
                     }
                     if let Some(keymap) = value
@@ -1912,7 +2557,8 @@ impl UiSettings {
                                     !candidate.is_empty()
                                         && !ShortcutId::ALL.iter().any(|other| {
                                             let existing = resolved.get(*other);
-                                            !existing.is_empty()
+                                            !id.shares_combo(*other)
+                                                && !existing.is_empty()
                                                 && platform_combo(existing)
                                                     == platform_combo(candidate)
                                         })
@@ -1930,13 +2576,21 @@ impl UiSettings {
                         .get_mut("keymap")
                         .and_then(serde_json::Value::as_object_mut)
                     {
-                        for (id, field) in [(ShortcutId::ToggleFiles, "toggleFiles")] {
+                        for (id, field) in [
+                            (ShortcutId::ToggleFiles, "toggleFiles"),
+                            (ShortcutId::StashPrompt, "stashPrompt"),
+                        ] {
                             let default = platform_combo(id.default_combo());
+                            // Save file may keep the stash's key (`shares_combo`).
+                            let shared = |other: &str| {
+                                id == ShortcutId::StashPrompt && other == "saveFile"
+                            };
                             let taken = !keymap.contains_key(field)
-                                && keymap.values().any(|existing| {
-                                    existing
-                                        .as_str()
-                                        .is_some_and(|combo| platform_combo(combo) == default)
+                                && keymap.iter().any(|(other, existing)| {
+                                    !shared(other)
+                                        && existing
+                                            .as_str()
+                                            .is_some_and(|combo| platform_combo(combo) == default)
                                 });
                             if taken {
                                 keymap.insert(field.into(), serde_json::json!(""));
@@ -1961,8 +2615,20 @@ impl UiSettings {
         std::fs::create_dir_all(data_dir)?;
         let path = Self::path(data_dir);
         let tmp = path.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Flattened, not through `serde_json::Value`, which would widen
+        // every `f32` (`1.8` → `1.7999999523162842`).
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            #[serde(flatten)]
+            settings: &'a UiSettings,
+            #[serde(rename = "pullRequestDestination")]
+            legacy_pull_request_destination: &'static str,
+        }
+        let json = serde_json::to_string_pretty(&Saved {
+            settings: self,
+            legacy_pull_request_destination: self.pull_request_destination.legacy_key(),
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, &path)
     }
@@ -2069,6 +2735,61 @@ mod tests {
         assert!(!loaded.compact_model_picker);
     }
 
+    /// Every build shares `ui-settings.json`, and up to v0.2.122 an unknown
+    /// `pullRequestDestination` reset every UI setting. A saved file keeps
+    /// that key to the names those builds know, and the full pick survives.
+    #[test]
+    fn saved_pull_request_destination_stays_readable_by_older_builds() {
+        // `PullRequestDestination` and the fields read here, as v0.2.122
+        // derives them.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum OldDestination {
+            Native,
+            External,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldBuild {
+            pull_request_destination: OldDestination,
+            sidebar_width: f32,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (destination, old) in [
+            (PullRequestDestination::Native, OldDestination::Native),
+            (PullRequestDestination::Browser, OldDestination::Native),
+            (PullRequestDestination::External, OldDestination::External),
+        ] {
+            let settings = UiSettings {
+                pull_request_destination: destination,
+                sidebar_width: 300.0,
+                ..UiSettings::default()
+            };
+            settings.save(dir.path()).unwrap();
+            let text = std::fs::read_to_string(UiSettings::path(dir.path())).unwrap();
+            let read: OldBuild = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.pull_request_destination, old, "{destination:?}");
+            assert_eq!(read.sidebar_width, 300.0);
+            assert_eq!(
+                UiSettings::load(dir.path()).pull_request_destination,
+                destination
+            );
+        }
+        // A file an older build wrote last: its legacy key is the pick.
+        let write = |text: &str| std::fs::write(UiSettings::path(dir.path()), text).unwrap();
+        write(r#"{"pullRequestDestination":"external"}"#);
+        assert_eq!(
+            UiSettings::load(dir.path()).pull_request_destination,
+            PullRequestDestination::External
+        );
+        // Both keys: the full pick wins over its legacy stand-in.
+        write(r#"{"pullRequestDestination":"native","pullRequestOpenIn":"browser"}"#);
+        assert_eq!(
+            UiSettings::load(dir.path()).pull_request_destination,
+            PullRequestDestination::Browser
+        );
+    }
+
     #[test]
     fn pull_request_destination_defaults_to_the_native_view_and_round_trips() {
         let existing: UiSettings = serde_json::from_str(r#"{"sidebarWidth":300}"#).unwrap();
@@ -2076,15 +2797,44 @@ mod tests {
             existing.pull_request_destination,
             PullRequestDestination::Native
         );
-        for destination in PullRequestDestination::ALL {
+        for (destination, stored) in PullRequestDestination::ALL
+            .into_iter()
+            .zip(["native", "browser", "external"])
+        {
             let settings = UiSettings {
                 pull_request_destination: destination,
                 ..existing.clone()
             };
-            let loaded: UiSettings =
-                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            let text = serde_json::to_string(&settings).unwrap();
+            assert!(
+                text.contains(&format!(r#""pullRequestOpenIn":"{stored}""#)),
+                "{text}"
+            );
+            let loaded: UiSettings = serde_json::from_str(&text).unwrap();
             assert_eq!(loaded.pull_request_destination, destination);
             assert_eq!(loaded.sidebar_width, 300.0);
+        }
+        // Unknown names and malformed values read as the native view without
+        // defaulting the rest of the file.
+        let dir = tempfile::tempdir().unwrap();
+        for raw in [
+            r#""sidePanel""#,
+            "42",
+            "null",
+            r#"{"destination":"external"}"#,
+        ] {
+            std::fs::write(
+                UiSettings::path(dir.path()),
+                format!(r#"{{"sidebarWidth": 300, "pullRequestDestination": {raw}}}"#),
+            )
+            .unwrap();
+            let loaded = UiSettings::load(dir.path());
+            assert_eq!(
+                loaded.pull_request_destination,
+                PullRequestDestination::Native,
+                "{raw}"
+            );
+            assert_eq!(loaded.sidebar_width, 300.0, "{raw}");
         }
     }
 
@@ -2107,6 +2857,8 @@ mod tests {
         );
         assert_eq!(loaded.reduce_motion, crate::motion::ReduceMotion::System);
         assert!(!loaded.pause_animations_in_background);
+        assert!(loaded.animated_dock_icon);
+        assert!(loaded.smooth_scrolling);
         assert_eq!(loaded.sidebar_width, 300.0);
         assert!(!loaded.sound_enabled);
         for sound in [
@@ -2396,6 +3148,9 @@ mod tests {
             loaded.code_font_size,
             crate::typography::CODE_FONT_SIZE_DEFAULT
         );
+        assert!(loaded.render_math);
+        assert_eq!(loaded.math_font, MathFont::Fira);
+        assert_eq!(loaded.math_size, MATH_SIZE_DEFAULT);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2755,6 +3510,8 @@ mod tests {
             sidebar_show_pull_request: false,
             sidebar_show_project_filter: false,
             sidebar_show_archived: false,
+            sidebar_show_zoomies: false,
+            sidebar_zoomies_open: false,
             github_star_banner_dismissed: true,
             chat_import_prompt_dismissed: true,
             last_space_id: Some("space-1".into()),
@@ -2798,6 +3555,8 @@ mod tests {
                 ..KeymapConfig::default()
             },
             escape_stops_active_agent: true,
+            conductor_preview: true,
+            auto_update_enabled: false,
             settings_section: crate::shell::SettingsSection::Shortcuts,
             composer_send_behavior: ComposerSendBehavior::ModEnter,
             skills_in_slash_menu: true,
@@ -2839,9 +3598,13 @@ mod tests {
             diff_split: true,
             diff_wrap: true,
             code_fences_fit_content: true,
+            render_math: false,
+            math_font: MathFont::StixTwo,
+            math_size: 135,
             transcript_width: 960.0,
             open_web_links_in_zeron: false,
             transcript_compact_mode: true,
+            show_receipts: false,
             pull_request_destination: PullRequestDestination::External,
             last_pull_request_repository: Some("acme/godspeed".into()),
             last_pull_request_device: Some("remote-device".into()),
@@ -2874,6 +3637,9 @@ mod tests {
             new_thread_background_effect: NewThreadBackgroundEffect::Ascii,
             reduce_motion: crate::motion::ReduceMotion::On,
             pause_animations_in_background: true,
+            animated_dock_icon: false,
+            dock_badge: false,
+            smooth_scrolling: false,
             legacy_accent_color: None,
         };
         settings.save(dir.path()).unwrap();
@@ -2881,6 +3647,9 @@ mod tests {
         assert!(json.contains(r#""diffWrap": true"#));
         assert_eq!(UiSettings::load(dir.path()), settings);
         assert!(json.contains(r#""codeFencesFitContent": true"#));
+        assert!(json.contains(r#""renderMath": false"#));
+        assert!(json.contains(r#""mathFont": "stixTwo""#));
+        assert!(json.contains(r#""mathSize": 135"#));
         assert!(json.contains(r#""openWebLinksInZeron": false"#));
         assert!(json.contains(r#""newThreadBackgroundEffect": "ascii""#));
         assert!(json.contains(r#""focalX": 0.25"#));
@@ -2888,6 +3657,8 @@ mod tests {
         assert!(json.contains(r#""zoom": 1.8"#));
         assert!(json.contains(r#""reduceMotion": "on""#));
         assert!(json.contains(r#""pauseAnimationsInBackground": true"#));
+        assert!(json.contains(r#""animatedDockIcon": false"#));
+        assert!(json.contains(r#""smoothScrolling": false"#));
         assert!(json.contains(r#""terminalFontFamily": "installed:Menlo""#));
         assert!(json.contains(r#""terminalFontSize": 15.0"#));
         assert!(json.contains(r#""codeFontFamily": "geist""#));
@@ -2903,6 +3674,7 @@ mod tests {
             revision: 0,
             saved_revision: 0,
             code_fences_generation: 0,
+            math_generation: 0,
             save_task: None,
         };
 
@@ -2961,6 +3733,7 @@ mod tests {
             revision: 0,
             saved_revision: 0,
             code_fences_generation: 0,
+            math_generation: 0,
             save_task: None,
         };
 
@@ -2974,6 +3747,163 @@ mod tests {
 
         assert!(!store.update_current(|settings| settings.code_fences_fit_content = false));
         assert_eq!(store.code_fences_generation, 2);
+    }
+
+    #[test]
+    fn math_generation_tracks_every_math_change_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore {
+            current: UiSettings::default(),
+            data_dir: dir.path().to_path_buf(),
+            revision: 0,
+            saved_revision: 0,
+            code_fences_generation: 0,
+            math_generation: 0,
+            save_task: None,
+        };
+
+        assert!(store.update_current(|settings| settings.code_fences_fit_content = true));
+        assert_eq!(store.math_generation, 0);
+
+        assert!(store.update_current(|settings| settings.render_math = false));
+        assert_eq!(store.math_generation, 1);
+        assert!(store.update_current(|settings| settings.math_font = MathFont::StixTwo));
+        assert_eq!(store.math_generation, 2);
+        assert!(store.update_current(|settings| settings.render_math = true));
+        assert_eq!(store.math_generation, 3);
+
+        assert!(!store.update_current(|settings| settings.math_font = MathFont::StixTwo));
+        assert_eq!(store.math_generation, 3);
+
+        assert!(store.update_current(|settings| settings.math_size = 120));
+        assert_eq!(store.math_generation, 4);
+        assert!(!store.update_current(|settings| settings.math_size = 120));
+        assert_eq!(store.math_generation, 4);
+        // A value the clamp heals back to the current size changes nothing.
+        assert!(store.update_current(|settings| settings.math_size = MATH_SIZE_MAX));
+        assert_eq!(store.math_generation, 5);
+        assert!(!store.update_current(|settings| settings.math_size = 500));
+        assert_eq!(store.math_generation, 5);
+    }
+
+    #[test]
+    fn math_settings_default_to_typeset_fira() {
+        let settings = UiSettings::default();
+        assert!(settings.render_math);
+        assert_eq!(settings.math_font, MathFont::Fira);
+        assert_eq!(settings.math_font.face(), zatex::bundled::Face::Fira);
+        assert_eq!(MathFont::StixTwo.face(), zatex::bundled::Face::StixTwo);
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["renderMath"], true);
+        assert_eq!(json["mathFont"], "fira");
+        assert_eq!(settings.math_size, 100);
+        assert_eq!(json["mathSize"], 100);
+    }
+
+    #[test]
+    fn every_math_font_round_trips_through_the_settings_file() {
+        let stored = [
+            "fira",
+            "stixTwo",
+            "computerModern",
+            "libertinus",
+            "pagella",
+            "euler",
+        ];
+        assert_eq!(MathFont::ALL.len(), zatex::bundled::Face::ALL.len());
+        for ((font, key), face) in MathFont::ALL
+            .into_iter()
+            .zip(stored)
+            .zip(zatex::bundled::Face::ALL)
+        {
+            assert_eq!(font.face(), face);
+            let settings = UiSettings {
+                math_font: font,
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["mathFont"], key);
+            let decoded: UiSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded.math_font, font);
+        }
+    }
+
+    #[test]
+    fn an_unknown_math_font_reads_as_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        for stored in [r#""someFutureFace""#, "3", "null"] {
+            std::fs::write(
+                UiSettings::path(dir.path()),
+                format!(r#"{{"sidebarWidth":300.0,"mathFont":{stored},"mathSize":150}}"#),
+            )
+            .unwrap();
+            let loaded = UiSettings::load(dir.path());
+            assert_eq!(loaded.math_font, MathFont::Fira, "{stored}");
+            // The rest of the file survives.
+            assert_eq!(loaded.sidebar_width, 300.0);
+            assert_eq!(loaded.math_size, 150);
+        }
+    }
+
+    #[test]
+    fn math_size_heals_out_of_range_values() {
+        for (value, expected) in [
+            (10, MATH_SIZE_MIN),
+            (0, MATH_SIZE_MIN),
+            (500, MATH_SIZE_MAX),
+            (75, 75),
+            (135, 135),
+            (200, 200),
+        ] {
+            let settings = UiSettings {
+                math_size: value,
+                ..Default::default()
+            }
+            .clamped();
+            assert_eq!(settings.math_size, expected, "{value}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(UiSettings::path(dir.path()), r#"{"mathSize":10}"#).unwrap();
+        assert_eq!(UiSettings::load(dir.path()).math_size, MATH_SIZE_MIN);
+    }
+
+    #[test]
+    fn a_malformed_math_size_never_fails_the_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (stored, expected) in [
+            // Numbers round, then clamp.
+            ("1.5", MATH_SIZE_MIN),
+            ("134.6", 135),
+            ("134.4", 134),
+            ("-1", MATH_SIZE_MIN),
+            ("1e300", MATH_SIZE_MAX),
+            ("99999999999999999999999", MATH_SIZE_MAX),
+            ("150", 150),
+            // Anything else is the default.
+            (r#""big""#, MATH_SIZE_DEFAULT),
+            (r#""150""#, MATH_SIZE_DEFAULT),
+            ("null", MATH_SIZE_DEFAULT),
+            ("true", MATH_SIZE_DEFAULT),
+            ("[150]", MATH_SIZE_DEFAULT),
+            (r#"{"size":150}"#, MATH_SIZE_DEFAULT),
+        ] {
+            std::fs::write(
+                UiSettings::path(dir.path()),
+                format!(
+                    r#"{{"sidebarWidth":300.0,"mathSize":{stored},"mathFont":"stixTwo","renderMath":false}}"#
+                ),
+            )
+            .unwrap();
+            let loaded = UiSettings::load(dir.path());
+            assert_eq!(loaded.math_size, expected, "{stored}");
+            // The rest of the file survives.
+            assert_eq!(loaded.sidebar_width, 300.0, "{stored}");
+            assert_eq!(loaded.math_font, MathFont::StixTwo, "{stored}");
+            assert!(!loaded.render_math, "{stored}");
+        }
+        // Absent, it's the default.
+        let settings: UiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.math_size, MATH_SIZE_DEFAULT);
     }
 
     #[test]
@@ -3631,13 +4561,36 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_stash_arrives_on_cmd_s_unless_another_action_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"keymap": {"saveFile": "mod-s"}}"#,
+        )
+        .unwrap();
+        let loaded = UiSettings::load(dir.path());
+        assert_eq!(loaded.keymap.stash_prompt, "mod-s");
+        assert_eq!(loaded.keymap.save_file, "mod-s");
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"keymap": {"saveFile": "mod-shift-s", "toggleSidebar": "mod-s"}}"#,
+        )
+        .unwrap();
+        let loaded = UiSettings::load(dir.path());
+        assert_eq!(loaded.keymap.stash_prompt, "", "the user's own Cmd+S wins");
+        assert_eq!(loaded.keymap.toggle_sidebar, "mod-s");
+    }
+
+    #[test]
     fn defaults_are_distinct_physical_keys() {
         // Distinct STRINGS is not enough — two defaults could still resolve to
         // the same keystroke through `platform_combo`.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         for id in ShortcutId::ALL {
             let bound = platform_combo(id.default_combo());
-            assert!(seen.insert(bound.clone()), "{bound:?} bound twice");
+            if let Some(owner) = seen.insert(bound.clone(), id) {
+                assert!(id.shares_combo(owner), "{bound:?} bound twice");
+            }
         }
     }
 
@@ -3838,6 +4791,114 @@ mod tests {
         // Elsewhere the textual form stands.
         assert_eq!(badge_combo_on(false, "mod-2"), "Ctrl+2");
         assert_eq!(badge_combo_on(false, "mod-shift-a"), "Ctrl+Shift+A");
+    }
+
+    #[test]
+    fn azerty_localizes_shortcuts_where_appkit_puts_them() {
+        let azerty = azerty_key_equivalents();
+        // The relocations an AZERTY Mac's own menus apply to these shortcuts.
+        for (us, here) in [
+            ("mod-1", "mod-&"),
+            ("mod-2", "mod-é"),
+            ("mod-/", "mod-:"),
+            ("mod-[", "mod-^"),
+            ("mod-]", "mod-$"),
+        ] {
+            assert_eq!(localize_combo(us, &azerty), here);
+        }
+        // Letters, named keys and keys AZERTY keeps in place stay put.
+        for combo in [
+            "mod-b",
+            "mod-shift-a",
+            "ctrl-tab",
+            "mod-enter",
+            "f5",
+            "mod-,",
+            "mod--",
+        ] {
+            assert_eq!(localize_combo(combo, &azerty), combo);
+        }
+        // So does every key on a US layout, and the bindable spelling
+        // localizes like the stored one.
+        assert_eq!(localize_combo("mod-1", &KeyEquivalents::default()), "mod-1");
+        assert_eq!(localize_combo("cmd-shift-/", &azerty), "cmd-shift-:");
+    }
+
+    #[test]
+    fn canonical_keys_invert_localization_on_every_reachable_key() {
+        let azerty = azerty_key_equivalents();
+        for here in azerty.values().copied().chain("abz,-=+?".chars()) {
+            let here = here.to_string();
+            let us = canonical_key(&here, &azerty).unwrap_or_else(|| panic!("{here} unreachable"));
+            assert_eq!(localize_key(&us, &azerty), here.as_str(), "{here} via {us}");
+        }
+        assert_eq!(canonical_key("tab", &azerty).as_deref(), Some("tab"));
+        assert_eq!(
+            canonical_combo("mod-alt-&", &azerty).as_deref(),
+            Some("mod-alt-1")
+        );
+        // AZERTY relocates @ and nothing lands on that key.
+        assert_eq!(canonical_key("@", &azerty), None);
+        // Two US keys sharing one target (Icelandic ] and }) take the lower.
+        let icelandic: KeyEquivalents = [(']', '´'), ('}', '´')].into_iter().collect();
+        assert_eq!(canonical_key("´", &icelandic).as_deref(), Some("]"));
+    }
+
+    #[test]
+    fn displayed_combos_name_the_key_the_bound_layout_types() {
+        let mac = cfg!(target_os = "macos");
+        set_bound_key_equivalents(azerty_key_equivalents());
+        assert_eq!(display_combo("mod-/"), display_combo_on(mac, "mod-:"));
+        assert_eq!(badge_combo("mod-1"), badge_combo_on(mac, "mod-&"));
+        assert_eq!(badge_combo("mod-b"), badge_combo_on(mac, "mod-b"));
+        set_bound_key_equivalents(KeyEquivalents::default());
+        assert_eq!(badge_combo("mod-1"), badge_combo_on(mac, "mod-1"));
+        // The layout's own letters read as their keycaps print them: ⌘é is
+        // no Shift chord.
+        assert_eq!(badge_combo_on(true, "mod-é"), "⌘é");
+        assert_eq!(display_combo_on(true, "mod-é"), "Cmd+é");
+        assert_eq!(badge_combo_on(true, "mod-shift-a"), "⇧⌘A");
+    }
+
+    #[test]
+    fn older_keymaps_adopt_us_keys_once() {
+        let azerty = azerty_key_equivalents();
+        // Recorded on AZERTY before combos were stored in US keys: ⌘& for
+        // Jump to session 1, and ⌘é — where Jump to session 2 now binds —
+        // for New session.
+        let mut keymap = KeymapConfig {
+            new_session: "mod-é".into(),
+            layout_neutral: false,
+            ..KeymapConfig::default()
+        };
+        keymap.set(ShortcutId::JumpSession(0), "mod-&".into());
+        keymap.adopt_layout_neutral(&azerty);
+        assert!(keymap.layout_neutral);
+        assert_eq!(keymap.get(ShortcutId::JumpSession(0)), "mod-1");
+        assert_eq!(keymap.get(ShortcutId::NewSession), "mod-2");
+        // The custom chord keeps its key; the default landing on it yields.
+        assert_eq!(keymap.get(ShortcutId::JumpSession(1)), "");
+        assert_eq!(keymap.get(ShortcutId::ToggleSidebar), "mod-b");
+        // Converted maps already store US keys: later passes change nothing.
+        keymap.set(ShortcutId::NewSession, "mod-&".into());
+        keymap.adopt_layout_neutral(&azerty);
+        assert_eq!(keymap.get(ShortcutId::NewSession), "mod-&");
+    }
+
+    #[test]
+    fn keymaps_written_before_us_keys_load_as_older() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"keymap": {"newSession": "mod-é"}}"#,
+        )
+        .unwrap();
+        assert!(!UiSettings::load(dir.path()).keymap.layout_neutral);
+        // Fresh maps are US keys, and say so once saved.
+        let fresh = UiSettings::default();
+        assert!(fresh.keymap.layout_neutral);
+        fresh.save(dir.path()).unwrap();
+        assert!(UiSettings::load(dir.path()).keymap.layout_neutral);
     }
 
     #[test]

@@ -23,12 +23,15 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 
 use zeron_doc::{DeletedSpace, REGISTRY_DOC_ID, RegistryDoc, WorkspaceDoc};
 use zeron_proto::projectless;
-use zeron_proto::{Chat, ChatConfig, Device, Session, SidebarPreferencesState, Space};
+use zeron_proto::{
+    Chat, ChatConfig, ChatIndicator, ChatLifecycle, Device, LifecycleState, Session,
+    SidebarPreferencesState, Space,
+};
 use zeron_sync::{DocsStore, RegistryClient, RegistryTuning};
 
 use crate::doc_host::EdgeConfig;
@@ -182,6 +185,7 @@ struct WorkspaceHostInner {
     devices_tx: watch::Sender<Vec<Device>>,
     sessions_tx: watch::Sender<Vec<Session>>,
     spaces_tx: watch::Sender<Vec<Space>>,
+    conductors_tx: watch::Sender<Vec<zeron_proto::Conductor>>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     room: Mutex<Option<Arc<RegistryClient>>>,
     /// Bumped on every registry change (local mutation or applied server
@@ -309,6 +313,7 @@ impl WorkspaceHost {
         let (devices_tx, _) = watch::channel(state.devices);
         let (sessions_tx, _) = watch::channel(state.sessions);
         let (spaces_tx, _) = watch::channel(state.spaces);
+        let (conductors_tx, _) = watch::channel(doc.conductors());
         let preferences = doc.sidebar_preferences();
         let (sidebar_preferences_tx, _) = watch::channel(SidebarPreferencesState {
             revision: 0,
@@ -333,6 +338,7 @@ impl WorkspaceHost {
                 devices_tx,
                 sessions_tx,
                 spaces_tx,
+                conductors_tx,
                 sidebar_preferences_tx,
                 room: Mutex::new(None),
                 changed_tx,
@@ -657,16 +663,20 @@ impl WorkspaceHost {
 
     /// Run a mutation under the registry lock, then wake the publish/persist
     /// task and push the write to the room.
-    fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
+    pub(crate) fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
         let result = f(&mut lock(&self.inner.reg));
+        self.announce_write();
+        result
+    }
+
+    fn announce_write(&self) {
         self.inner.bump_changed();
         if let Some(room) = lock(&self.inner.room).as_ref() {
             room.nudge();
         }
-        result
     }
 
-    fn read<R>(&self, f: impl FnOnce(&RegistryDoc) -> R) -> R {
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&RegistryDoc) -> R) -> R {
         f(&lock(&self.inner.reg))
     }
 
@@ -682,6 +692,10 @@ impl WorkspaceHost {
 
     pub fn read_chats(&self) -> Result<Vec<Chat>, EngineError> {
         Ok(self.read(|doc| doc.read_chats())?)
+    }
+
+    pub fn chat_notifies_parent(&self, chat_id: &str) -> Result<bool, EngineError> {
+        Ok(self.read(|doc| doc.chat_notifies_parent(chat_id))?)
     }
 
     pub fn read_devices(&self) -> Result<Vec<Device>, EngineError> {
@@ -715,6 +729,14 @@ impl WorkspaceHost {
         Ok(())
     }
 
+    pub fn pinned_chat_ids(&self) -> Vec<String> {
+        self.read(|doc| {
+            doc.sidebar_preferences()
+                .map(|prefs| prefs.pinned_session_ids)
+                .unwrap_or_default()
+        })
+    }
+
     // ── watches (WatchChats / WatchDevices / merged WatchSessions) ──────────
 
     pub fn watch_chats(&self) -> watch::Receiver<Vec<Chat>> {
@@ -732,6 +754,11 @@ impl WorkspaceHost {
 
     pub fn watch_spaces(&self) -> watch::Receiver<Vec<Space>> {
         self.inner.spaces_tx.subscribe()
+    }
+
+    /// Every conductor row (archived included), oldest first.
+    pub fn watch_conductors(&self) -> watch::Receiver<Vec<zeron_proto::Conductor>> {
+        self.inner.conductors_tx.subscribe()
     }
 
     pub fn watch_sidebar_preferences(&self) -> watch::Receiver<SidebarPreferencesState> {
@@ -875,10 +902,16 @@ impl WorkspaceHost {
     /// Sidebar freshness on message persist: preview = first 120 chars of the last
     /// message's text. Claims the row first so a pre-workspace chat gains one.
     pub fn note_message(&self, chat_id: &str, text: &str) {
+        // Annotation tokens carry their element as hex; previews read the label.
+        let text = zeron_proto::annotation::annotation_display(text);
         let preview: String = text.chars().take(120).collect();
         let result = self.claim_chat(chat_id, None).and_then(|_| {
-            self.mutate(|doc| doc.set_chat_last_message(chat_id, &preview, Utc::now()))
-                .map_err(EngineError::from)
+            self.mutate(|doc| {
+                let now = Utc::now();
+                doc.set_chat_last_message(chat_id, &preview, now)?;
+                doc.wake_chat(chat_id, now)
+            })
+            .map_err(EngineError::from)
         });
         if let Err(err) = result {
             tracing::warn!(chat = %chat_id, error = %err, "registry last-message write failed");
@@ -918,7 +951,17 @@ impl WorkspaceHost {
     /// Session-status row upsert (sessions engine transitions land here too, in
     /// addition to the local watch channel).
     pub fn record_session(&self, session: &Session) {
-        if let Err(err) = self.mutate(|doc| doc.upsert_session(session)) {
+        let recorded = self.mutate(|doc| {
+            let changed = doc
+                .session(&session.chat_id)
+                .is_none_or(|before| before.status != session.status);
+            doc.upsert_session(session)?;
+            if changed && session.status != zeron_proto::SessionStatus::Idle {
+                doc.wake_chat(&session.chat_id, Utc::now())?;
+            }
+            Ok::<_, zeron_doc::DocError>(())
+        });
+        if let Err(err) = recorded {
             tracing::warn!(chat = %session.chat_id, error = %err, "registry session write failed");
         }
     }
@@ -952,7 +995,58 @@ impl WorkspaceHost {
         cwd: Option<String>,
         parent_chat_id: Option<String>,
     ) -> Result<(), EngineError> {
-        if self.read(|doc| doc.chat(chat_id))?.is_some() {
+        self.create_chat_with_parent_notify(
+            chat_id,
+            space_id,
+            device_id,
+            config,
+            cwd,
+            parent_chat_id,
+            false,
+        )
+    }
+
+    pub fn create_chat_with_parent_notify(
+        &self,
+        chat_id: &str,
+        space_id: Option<&str>,
+        device_id: Option<&str>,
+        config: Option<ChatConfig>,
+        cwd: Option<String>,
+        parent_chat_id: Option<String>,
+        notify_parent: bool,
+    ) -> Result<(), EngineError> {
+        if let Some(existing) = self.read(|doc| doc.chat(chat_id))? {
+            if notify_parent {
+                let parent_id = parent_chat_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| EngineError::Other("notify requires a parent chat".into()))?;
+                if existing.parent_chat_id.as_deref() != Some(parent_id) {
+                    return Err(EngineError::Other(
+                        "notify retry does not match the existing child relationship".into(),
+                    ));
+                }
+                if device_id.is_some_and(|device| device != existing.device_id)
+                    || space_id
+                        .is_some_and(|space_id| existing.space_id.as_deref() != Some(space_id))
+                {
+                    return Err(EngineError::Other(
+                        "notify retry does not match the existing child device or space".into(),
+                    ));
+                }
+                let parent = self.read(|doc| doc.chat(parent_id))?.ok_or_else(|| {
+                    EngineError::Other(format!("no such parent chat: {parent_id}"))
+                })?;
+                if !self.chat_may_parent(&parent)? || parent.device_id != existing.device_id {
+                    return Err(EngineError::Other(
+                        "notify requires a top-level parent and child hosted on the same device"
+                            .into(),
+                    ));
+                }
+                self.mutate(|doc| doc.set_chat_notify_parent(chat_id, true))?;
+            }
             return Ok(()); // idempotent: optimistic client retries never duplicate
         }
         let space = match space_id {
@@ -971,6 +1065,28 @@ impl WorkspaceHost {
                 ));
             }
         };
+        let parent_chat_id = parent_chat_id.filter(|p| !p.trim().is_empty());
+        if let Some(parent_id) = parent_chat_id.as_deref() {
+            self.check_conductor_depth(parent_id)?;
+        }
+        if notify_parent {
+            let parent_id = parent_chat_id
+                .as_deref()
+                .ok_or_else(|| EngineError::Other("notify requires a parent chat".into()))?;
+            let parent = self
+                .read(|doc| doc.chat(parent_id))?
+                .ok_or_else(|| EngineError::Other(format!("no such parent chat: {parent_id}")))?;
+            if !self.chat_may_parent(&parent)? {
+                return Err(EngineError::Other(
+                    "notify requires a top-level parent chat".into(),
+                ));
+            }
+            if parent.device_id != host_device {
+                return Err(EngineError::Other(
+                    "notify is only supported when the parent and child use the same device".into(),
+                ));
+            }
+        }
         let created_at = Utc::now();
         let cwd = match &space {
             Some(space) => cwd.unwrap_or_else(|| space.path.clone()),
@@ -1006,8 +1122,13 @@ impl WorkspaceHost {
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
                 parent_chat_id: parent_chat_id.filter(|p| !p.trim().is_empty()),
+                limit: None,
+                lifecycle: Default::default(),
             })
         })?;
+        if notify_parent {
+            self.mutate(|doc| doc.set_chat_notify_parent(chat_id, true))?;
+        }
         Ok(())
     }
 
@@ -1181,6 +1302,97 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_config(chat_id, config))?)
     }
 
+    /// Settle, snooze or wake a chat on the user's say-so. Refuses to hide a
+    /// thread that is running or waiting on the user, or a snooze that does
+    /// not end in the coming year. With `expected`, applies only while the
+    /// chat is still in that state: false for a stale undo, so nothing newer
+    /// is overwritten.
+    pub fn change_chat_lifecycle(
+        &self,
+        chat_id: &str,
+        state: LifecycleState,
+        expected: Option<LifecycleState>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let mut reg = lock(&self.inner.reg);
+        let chat = reg
+            .chat(chat_id)?
+            .ok_or_else(|| EngineError::Other(format!("no such chat: {chat_id}")))?;
+        if expected.is_some_and(|expected| chat.lifecycle.at(now) != expected) {
+            return Ok(false);
+        }
+        validate_lifecycle_change(&chat, reg.session(chat_id).as_ref(), state, now)?;
+        let written = reg.set_chat_lifecycle(chat_id, &ChatLifecycle::new(state, now))?;
+        drop(reg);
+        self.announce_write();
+        Ok(written)
+    }
+
+    /// Write a lifecycle as is (the host's own timers and recovery flows).
+    pub fn set_chat_lifecycle(
+        &self,
+        chat_id: &str,
+        lifecycle: &ChatLifecycle,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_lifecycle(chat_id, lifecycle))?)
+    }
+
+    /// Swap the chat's lifecycle from `from` to `to` in one registry
+    /// transaction; false when it is no longer `from` (changed meanwhile).
+    pub fn replace_chat_lifecycle(
+        &self,
+        chat_id: &str,
+        from: &ChatLifecycle,
+        to: &ChatLifecycle,
+    ) -> Result<bool, EngineError> {
+        let mut reg = lock(&self.inner.reg);
+        let current = reg.chat(chat_id)?.map(|chat| chat.lifecycle);
+        if current.as_ref() != Some(from) {
+            return Ok(false);
+        }
+        let written = reg.set_chat_lifecycle(chat_id, to)?;
+        drop(reg);
+        self.announce_write();
+        Ok(written)
+    }
+
+    /// Clear the synced seen marker: the chat reads unread on every device.
+    pub fn mark_chat_unread(&self, chat_id: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.clear_chat_seen(chat_id))?)
+    }
+
+    /// Set or clear the chat's usage-limit marker (`limit_recovery`).
+    pub fn set_chat_limit(
+        &self,
+        chat_id: &str,
+        limit: Option<&zeron_proto::ChatLimit>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_limit(chat_id, limit))?)
+    }
+
+    /// Rewrite the chat's usage-limit marker from its current value in one
+    /// registry transaction, so concurrent edits cannot drop each other.
+    /// `edit` returns the replacement, or `None` to leave it; a chat with no
+    /// marker is left alone. Returns the marker written.
+    pub fn update_chat_limit(
+        &self,
+        chat_id: &str,
+        edit: impl FnOnce(&zeron_proto::ChatLimit) -> Option<zeron_proto::ChatLimit>,
+    ) -> Result<Option<zeron_proto::ChatLimit>, EngineError> {
+        let mut reg = lock(&self.inner.reg);
+        let Some(next) = reg
+            .chat(chat_id)?
+            .and_then(|chat| chat.limit)
+            .and_then(|limit| edit(&limit))
+        else {
+            return Ok(None);
+        };
+        reg.set_chat_limit(chat_id, Some(&next))?;
+        drop(reg);
+        self.announce_write();
+        Ok(Some(next))
+    }
+
     /// Tombstone: removes the chats (and session-status) row; the per-chat session
     /// doc remains untouched.
     pub fn delete_chat(&self, chat_id: &str) -> Result<bool, EngineError> {
@@ -1210,6 +1422,45 @@ impl WorkspaceHost {
     /// worktree). Resume is cwd-scoped — the next run there starts fresh.
     pub fn set_chat_cwd(&self, chat_id: &str, cwd: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_cwd(chat_id, cwd))?)
+    }
+
+    /// Re-home a chat onto a different project, but only before its first real
+    /// turn. Guarded: returns `EngineError::ChatAlreadyStarted` if the chat has
+    /// already had a message or a harness session. Refreshes the derived
+    /// project fields (device, cwd, branch, checkout, harness session) so
+    /// nothing is left pointing at the old project.
+    pub fn set_chat_project(&self, chat_id: &str, space_id: &str) -> Result<(), EngineError> {
+        let space = self
+            .space(space_id)?
+            .ok_or_else(|| EngineError::Other(format!("no such space: {space_id}")))?;
+        self.mutate(|doc| {
+            let chat = doc
+                .chat(chat_id)?
+                .ok_or_else(|| EngineError::Other(format!("no such chat: {chat_id}")))?;
+            // "Hasn't started yet": no message has landed in the transcript AND
+            // no harness session has been minted for this chat. Either signals a
+            // real turn has begun (or at least a run has been dispatched).
+            let started = chat.last_message_at.is_some()
+                || chat
+                    .harness_session_id
+                    .as_deref()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+            if started {
+                return Err(EngineError::ChatAlreadyStarted);
+            }
+            let mut chat = chat;
+            chat.space_id = Some(space.id.clone());
+            chat.device_id = space.device_id.clone();
+            chat.cwd = Some(space.path.clone());
+            chat.branch = None;
+            chat.checkout_id = None;
+            chat.harness_session_id = None;
+            chat.harness_session_cwd = None;
+            doc.upsert_chat(&chat)?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Canonical checkout identity for the chat's cwd (diff grouping key).
@@ -1263,6 +1514,7 @@ impl WorkspaceHostInner {
                 Err(error) => tracing::warn!(%error, "sidebar pin cleanup failed"),
             }
             self.publish_sidebar_preferences(&doc, registry_synced);
+            publish_if_changed(&self.conductors_tx, doc.conductors());
             doc.read_all()
         };
         match snapshot {
@@ -1762,6 +2014,33 @@ impl zeron_sync::RegistryTransport for WsDerivedRegistryTransport {
     }
 }
 
+/// The furthest ahead a snooze may end.
+const MAX_SNOOZE: chrono::TimeDelta = chrono::TimeDelta::days(366);
+
+fn validate_lifecycle_change(
+    chat: &Chat,
+    session: Option<&Session>,
+    state: LifecycleState,
+    now: DateTime<Utc>,
+) -> Result<(), EngineError> {
+    let refuse = |message: &str| Err(EngineError::Other(message.into()));
+    match state {
+        LifecycleState::Active => return Ok(()),
+        LifecycleState::Snoozed { until } if until <= now || until > now + MAX_SNOOZE => {
+            return refuse("Pick a time within the next year");
+        }
+        _ => {}
+    }
+    let live = matches!(
+        zeron_proto::view::display_status(chat, session, now),
+        ChatIndicator::Working | ChatIndicator::AwaitingInput | ChatIndicator::AwaitingApproval
+    );
+    if live {
+        return refuse("A thread that is running or waiting on you stays in the list");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{device_name_on_boot, linked_worktree_root};
@@ -2143,5 +2422,47 @@ mod tests {
         std::fs::create_dir_all(&odd).unwrap();
         std::fs::write(odd.join(".git"), "gitdir: /somewhere/else\n").unwrap();
         assert_eq!(linked_worktree_root(&odd), None);
+    }
+
+    #[tokio::test]
+    async fn set_chat_project_rehomes_before_first_turn() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        host.create_space("space-a", "test-device", "/project-a", None, false)
+            .unwrap();
+        host.create_space("space-b", "test-device", "/project-b", None, false)
+            .unwrap();
+        host.create_chat("chat-1", Some("space-a"), Some("test-device"), None, None)
+            .unwrap();
+        // Success path: re-home before first turn.
+        host.set_chat_project("chat-1", "space-b").unwrap();
+        let chat = host.chat("chat-1").unwrap().unwrap();
+        assert_eq!(chat.space_id.as_deref(), Some("space-b"));
+        assert_eq!(chat.device_id, "test-device");
+        assert_eq!(chat.cwd.as_deref(), Some("/project-b"));
+        assert!(chat.branch.is_none());
+        assert!(chat.checkout_id.is_none());
+        assert!(chat.harness_session_id.is_none());
+
+        // Failure path: rejected after first turn.
+        host.create_chat("chat-2", Some("space-a"), Some("test-device"), None, None)
+            .unwrap();
+        host.set_chat_activity("chat-2", Some(1_700_000_000_000), None)
+            .unwrap();
+        let err = host.set_chat_project("chat-2", "space-b").unwrap_err();
+        assert!(matches!(err, EngineError::ChatAlreadyStarted));
     }
 }

@@ -15,8 +15,8 @@ use crate::popover::{self, ScrollRailHost};
 mod appshots_page;
 use crate::settings::widgets;
 use crate::settings::{
-    ComposerSendBehavior, KeymapConfig, PullRequestDestination, SavePolicy, ShortcutId,
-    combo_from_keystroke, display_combo,
+    ComposerSendBehavior, KeyEquivalents, KeymapConfig, PullRequestDestination, SavePolicy,
+    ShortcutId, canonical_key, combo_from_keystroke, display_combo, key_equivalents,
 };
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -32,11 +32,26 @@ pub enum RecordOutcome {
     Set(String),
 }
 
-pub fn record_key(key: &str, ctrl: bool, alt: bool, shift: bool, cmd: bool) -> RecordOutcome {
+/// `key` is what the layout reported; `equivalents` that layout's
+/// [`KeyEquivalents`]. The combo stores the US key behind it, the spelling
+/// defaults use (AZERTY ⌘& records as "mod-1"), so stored-combo conflict
+/// checks keep seeing one chord per key. A key no stored combo can reach is
+/// unusable.
+pub fn record_key(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    cmd: bool,
+    equivalents: &KeyEquivalents,
+) -> RecordOutcome {
     if key.eq_ignore_ascii_case("escape") {
         return RecordOutcome::Cancelled;
     }
-    match combo_from_keystroke(ctrl, alt, shift, cmd, key) {
+    let Some(key) = canonical_key(key, equivalents) else {
+        return RecordOutcome::Ignored;
+    };
+    match combo_from_keystroke(ctrl, alt, shift, cmd, &key) {
         Some(combo) => RecordOutcome::Set(combo),
         None => RecordOutcome::Ignored,
     }
@@ -84,7 +99,20 @@ pub struct ShortcutsPage {
     semantic_access_prompted: bool,
     /// Settings → General's thread naming card (its own title-bound picker).
     thread_naming: Entity<crate::settings::thread_naming::ThreadNamingCard>,
+    /// Settings → General's usage-limit recovery default.
+    usage_limits: Entity<crate::settings::usage_limits::UsageLimitsCard>,
+    /// Settings → General's opt-in auto-settle of inactive threads.
+    thread_lifecycle: Entity<crate::settings::thread_lifecycle::ThreadLifecycleCard>,
+    /// Settings → General's opt-in question timeout default.
+    question_timeout: Entity<crate::settings::question_timeout::QuestionTimeoutCard>,
+    /// Settings → General's anonymous usage stats switch (Privacy).
+    telemetry: Entity<crate::settings::telemetry::TelemetryCard>,
+    /// Settings → General's shared build slots and sccache (Builds).
+    build_slots: Entity<crate::settings::build_slots::BuildSlotsCard>,
     worktrees: Entity<super::worktrees::WorktreeSettingsCard>,
+    /// Re-renders Settings → General's Updates row as checks and downloads
+    /// progress.
+    _app_update_observation: Option<gpui::Subscription>,
     _state: Entity<AppState>,
 }
 
@@ -129,7 +157,29 @@ impl ShortcutsPage {
                 let state = state.clone();
                 cx.new(|cx| crate::settings::thread_naming::ThreadNamingCard::new(state, cx))
             },
+            usage_limits: {
+                let state = state.clone();
+                cx.new(|cx| crate::settings::usage_limits::UsageLimitsCard::new(state, cx))
+            },
+            thread_lifecycle: {
+                let state = state.clone();
+                cx.new(|cx| crate::settings::thread_lifecycle::ThreadLifecycleCard::new(state, cx))
+            },
+            question_timeout: {
+                let state = state.clone();
+                cx.new(|cx| crate::settings::question_timeout::QuestionTimeoutCard::new(state, cx))
+            },
+            telemetry: {
+                let state = state.clone();
+                cx.new(|cx| crate::settings::telemetry::TelemetryCard::new(state, cx))
+            },
+            build_slots: {
+                let state = state.clone();
+                cx.new(|cx| crate::settings::build_slots::BuildSlotsCard::new(state, cx))
+            },
             worktrees: cx.new(|cx| super::worktrees::WorktreeSettingsCard::new(state.clone(), cx)),
+            _app_update_observation: crate::app_update::AppUpdate::global(cx)
+                .map(|update| cx.observe(&update, |_, _, cx| cx.notify())),
             _state: state,
         }
     }
@@ -228,6 +278,7 @@ impl ShortcutsPage {
             mods.alt,
             mods.shift,
             mods.platform,
+            &key_equivalents(cx),
         ) {
             RecordOutcome::Cancelled => {
                 self.stop_recording();
@@ -356,6 +407,77 @@ impl ShortcutsPage {
     }
 }
 
+/// Settings → General → Updates: "Check for updates automatically" (on by
+/// default; scheduled checks, background download and install-on-quit) with
+/// the current state underneath, and "Check now".
+fn render_updates_row(theme: &Theme, cx: &mut Context<ShortcutsPage>) -> gpui::Div {
+    let enabled = crate::settings::current(cx).auto_update_enabled;
+    let current = zeron_update::current_version();
+    let detail = match crate::app_update::AppUpdate::global(cx) {
+        Some(update) => {
+            let update = update.read(cx);
+            crate::app_update::settings_detail(
+                current,
+                update.status(),
+                update.flow(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+        }
+        None => format!("You're on {current}."),
+    };
+    widgets::card_row(theme, true)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(widgets::row_title(theme, "Check for updates automatically"))
+                .child(widgets::meta_line(
+                    theme,
+                    vec![div().child(detail).into_any_element()],
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    widgets::text_action(theme, widgets::ActionTone::Quiet, "Check now")
+                        .id("updates-check-now")
+                        .tab_index(0)
+                        .role(gpui::Role::Button)
+                        .focus_visible(|s| s.border_2().border_color(theme.accent))
+                        .on_click(|_, _, cx| crate::app_update::check_for_updates(cx)),
+                )
+                .child(
+                    widgets::toggle_switch(theme, enabled, "auto-update-enabled")
+                        .id("auto-update-enabled-toggle")
+                        .tab_index(0)
+                        .role(gpui::Role::Switch)
+                        .aria_label("Check for updates automatically")
+                        .aria_toggled(if enabled {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
+                        .focus_visible(|s| s.border_2().border_color(theme.accent))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::settings::update(SavePolicy::Immediate, cx, |settings| {
+                                settings.auto_update_enabled = !enabled
+                            });
+                            if let Some(update) = crate::app_update::AppUpdate::global(cx) {
+                                update.update(cx, |update, cx| {
+                                    update.set_automatic_checks(!enabled, cx)
+                                });
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
 impl popover::ScrollRailHost for ShortcutsPage {
     fn rail_bar(&mut self) -> &mut popover::MenuScrollbarState {
         self.scroll.rail_bar()
@@ -445,6 +567,7 @@ impl ShortcutField {
             mods.alt,
             mods.shift,
             mods.platform,
+            &key_equivalents(cx),
         ) {
             RecordOutcome::Cancelled => self.stop_recording(),
             RecordOutcome::Ignored => {}
@@ -667,7 +790,9 @@ fn refusal(
 pub fn conflict_owner(keymap: &KeymapConfig, id: ShortcutId, combo: &str) -> Option<ShortcutId> {
     ShortcutId::ALL
         .into_iter()
-        .find(|&other| other.available() && other != id && keymap.get(other) == combo)
+        .find(|&other| {
+            other.available() && other != id && !id.shares_combo(other) && keymap.get(other) == combo
+        })
 }
 
 pub fn send_combo_is_reserved(_behavior: ComposerSendBehavior, combo: &str) -> bool {
@@ -705,15 +830,24 @@ fn group(id: ShortcutId) -> &'static str {
         ShortcutId::ToggleSidebar
         | ShortcutId::ToggleChanges
         | ShortcutId::ToggleFiles
-        | ShortcutId::ToggleTerminal => "Panels",
-        ShortcutId::NewProject => "Projects",
+        | ShortcutId::ToggleTerminal
+        | ShortcutId::ToggleDiffPane
+        | ShortcutId::ReopenClosedTab => "Panels",
+        ShortcutId::NewProject | ShortcutId::OpenProjectPicker => "Projects",
         ShortcutId::ToggleDictation => "Voice",
         ShortcutId::OpenModelPicker
         | ShortcutId::CycleAccessMode
+        | ShortcutId::IncreaseEffort
+        | ShortcutId::DecreaseEffort
         | ShortcutId::NewSession
         | ShortcutId::NextSession
         | ShortcutId::PrevSession
-        | ShortcutId::ArchiveSession => "Sessions",
+        | ShortcutId::ArchiveSession
+        | ShortcutId::SettleSession
+        | ShortcutId::NavigateBack
+        | ShortcutId::NavigateForward
+        | ShortcutId::MissionControl
+        | ShortcutId::StashPrompt => "Sessions",
         ShortcutId::JumpSession(_) => "Jump to session",
     }
 }
@@ -738,6 +872,7 @@ impl Render for ShortcutsPage {
         let escape_stops_active_agent = self.escape_stops_active_agent;
         let send_behavior = self.composer_send_behavior;
         let compact_mode = crate::settings::transcript_compact_mode(cx);
+        let show_receipts = crate::settings::show_receipts(cx);
         let customized = self.keymap != KeymapConfig::default()
             || escape_stops_active_agent
             || send_behavior != ComposerSendBehavior::default();
@@ -808,6 +943,39 @@ impl Render for ShortcutsPage {
                         cx.notify();
                     })),
             );
+        let receipts_row = widgets::card_row(&theme, false)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(widgets::row_title(&theme, "Show receipts after turns"))
+                    .child(widgets::meta_line(
+                        &theme,
+                        vec![
+                            div()
+                                .child("Time, tools, files and tokens for each finished turn.")
+                                .into_any_element(),
+                        ],
+                    )),
+            )
+            .child(
+                widgets::toggle_switch(&theme, show_receipts, "transcript-show-receipts")
+                    .id("transcript-show-receipts-toggle")
+                    .tab_index(0)
+                    .role(gpui::Role::Switch)
+                    .aria_label("Show receipts after turns")
+                    .aria_toggled(if show_receipts {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focus_visible(|s| s.border_2().border_color(theme.accent))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::settings::set_show_receipts(!show_receipts, cx);
+                        cx.notify();
+                    })),
+            );
         let compact_model_picker = crate::settings::compact_model_picker(cx);
         let compact_model_picker_row = widgets::card_row(&theme, false)
             .child(
@@ -843,6 +1011,43 @@ impl Render for ShortcutsPage {
                             cx,
                             |settings| settings.compact_model_picker = !compact_model_picker,
                         );
+                        cx.refresh_windows();
+                        cx.notify();
+                    })),
+            );
+        let conductor_preview = crate::settings::conductor_preview(cx);
+        let conductor_preview_row = widgets::card_row(&theme, false)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(widgets::row_title(&theme, "Conductor (preview)"))
+                    .child(widgets::meta_line(
+                        &theme,
+                        vec![
+                            div()
+                                .child("Show Conductor in the sidebar: one main chat per folder that runs sub-agents.")
+                                .into_any_element(),
+                        ],
+                    )),
+            )
+            .child(
+                widgets::toggle_switch(&theme, conductor_preview, "conductor-preview")
+                    .id("conductor-preview-toggle")
+                    .tab_index(0)
+                    .role(gpui::Role::Switch)
+                    .aria_label("Conductor (preview)")
+                    .aria_toggled(if conductor_preview {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focus_visible(|s| s.border_2().border_color(theme.accent))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::settings::update(SavePolicy::Immediate, cx, |settings| {
+                            settings.conductor_preview = !conductor_preview
+                        });
                         cx.refresh_windows();
                         cx.notify();
                     })),
@@ -919,12 +1124,13 @@ impl Render for ShortcutsPage {
                             &theme,
                             vec![
                                 div()
-                                    .child("Applies to PR badges and the Pull requests board.")
+                                    .child(pull_request_destination.description())
                                     .into_any_element(),
                             ],
                         )),
                 )
                 .child(pull_request_destination_control);
+            let updates_row = render_updates_row(&theme, cx);
             let scrollbar = self.render_scrollbar(&theme, cx);
             return div()
                 .id("general-settings-page-host")
@@ -948,8 +1154,10 @@ impl Render for ShortcutsPage {
                                         widgets::section_card(&theme)
                                             .child(send_behavior_row)
                                             .child(compact_mode_row)
+                                            .child(receipts_row)
                                             .child(compact_model_picker_row)
-                                            .child(escape_behavior_row),
+                                            .child(escape_behavior_row)
+                                            .child(conductor_preview_row),
                                     )
                                     .child(widgets::section(
                                         &theme,
@@ -958,8 +1166,20 @@ impl Render for ShortcutsPage {
                                             .mt_0()
                                             .child(pull_request_destination_row),
                                     ))
+                                    .child(widgets::section(
+                                        &theme,
+                                        "Updates",
+                                        widgets::section_card(&theme)
+                                            .mt_0()
+                                            .child(updates_row),
+                                    ))
                                     .child(self.thread_naming.clone())
-                                    .child(self.worktrees.clone()),
+                                    .child(self.usage_limits.clone())
+                                    .child(self.thread_lifecycle.clone())
+                                    .child(self.question_timeout.clone())
+                                    .child(self.worktrees.clone())
+                                    .child(self.build_slots.clone())
+                                    .child(self.telemetry.clone()),
                             ),
                     )
                     .fade_overflow_y(&self.scroll.scroll),
@@ -1236,6 +1456,74 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pull_request_destination_menu_saves_each_destination(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::default());
+            crate::settings::init(crate::settings::UiSettings::default(), dir.path(), cx);
+        });
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new());
+            let mut page = ShortcutsPage::new(
+                state,
+                KeymapConfig::default(),
+                false,
+                ComposerSendBehavior::Enter,
+                false,
+                false,
+                AppshotDestination::Automatic,
+                cx,
+            );
+            page.show_section(false, true);
+            page
+        });
+        // The menu lists the pull request view, the in-app browser and the
+        // default browser, in that order.
+        for (option, destination) in [
+            (
+                "pull-request-destination-option-2",
+                PullRequestDestination::External,
+            ),
+            (
+                "pull-request-destination-option-0",
+                PullRequestDestination::Native,
+            ),
+            (
+                "pull-request-destination-option-1",
+                PullRequestDestination::Browser,
+            ),
+        ] {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let trigger = cx.debug_bounds("pull-request-destination").unwrap();
+            cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear());
+            let row = cx.debug_bounds(option).unwrap();
+            cx.simulate_click(row.center(), gpui::Modifiers::default());
+            page.update(cx, |page, cx| {
+                assert!(!page.pull_request_destination_select.is_open());
+                assert_eq!(
+                    crate::settings::current(cx).pull_request_destination,
+                    destination
+                );
+            });
+            // Let the menu's exit animation finish before opening it again.
+            std::thread::sleep(
+                crate::motion::MENU_OUT
+                    .total()
+                    .mul_f32(crate::motion::speed_scale()),
+            );
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            crate::settings::UiSettings::load(dir.path()).pull_request_destination,
+            PullRequestDestination::Browser
+        );
+    }
+
+    #[gpui::test]
     fn appshots_setup_can_be_enabled_and_configured_by_keyboard(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui_base::init(cx);
@@ -1391,35 +1679,74 @@ mod tests {
 
     #[test]
     fn recording_outcomes() {
+        let us = KeyEquivalents::default();
         assert_eq!(
-            record_key("escape", false, false, false, false),
+            record_key("escape", false, false, false, false, &us),
             RecordOutcome::Cancelled
         );
         assert_eq!(
-            record_key("Escape", true, false, false, false),
+            record_key("Escape", true, false, false, false, &us),
             RecordOutcome::Cancelled
         );
         assert_eq!(
-            record_key("s", false, false, false, true),
+            record_key("s", false, false, false, true, &us),
             RecordOutcome::Set("mod-s".into())
         );
         assert_eq!(
-            record_key("k", false, true, true, true),
+            record_key("k", false, true, true, true, &us),
             RecordOutcome::Set("mod-alt-shift-k".into())
         );
         // macOS-only: elsewhere ctrl IS the primary and records as "mod".
         #[cfg(target_os = "macos")]
         assert_eq!(
-            record_key("tab", true, false, true, false),
+            record_key("tab", true, false, true, false, &us),
             RecordOutcome::Set("ctrl-shift-tab".into())
         );
         // Bare modifiers stay recording.
         assert_eq!(
-            record_key("shift", false, false, true, false),
+            record_key("shift", false, false, true, false, &us),
             RecordOutcome::Ignored
         );
         assert_eq!(
-            record_key("ctrl", true, false, false, false),
+            record_key("ctrl", true, false, false, false, &us),
+            RecordOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn azerty_records_the_us_key_behind_each_chord() {
+        let azerty = crate::settings::azerty_key_equivalents();
+        // ⌘& is AZERTY's ⌘1: it records as the default's own spelling, so
+        // the conflict check sees Jump to session 1 holding it.
+        let RecordOutcome::Set(combo) = record_key("&", false, false, false, true, &azerty) else {
+            panic!("expected Set");
+        };
+        assert_eq!(combo, "mod-1");
+        assert_eq!(
+            conflict_owner(&KeymapConfig::default(), ShortcutId::NewSession, &combo),
+            Some(ShortcutId::JumpSession(0))
+        );
+        assert_eq!(
+            record_key(":", false, false, false, true, &azerty),
+            RecordOutcome::Set("mod-/".into())
+        );
+        // ⌘⇧è types 7, where AZERTY puts US ⌘&.
+        assert_eq!(
+            record_key("7", false, false, false, true, &azerty),
+            RecordOutcome::Set("mod-&".into())
+        );
+        // Letters and keys AZERTY keeps in place record as typed.
+        assert_eq!(
+            record_key("é", false, false, false, true, &azerty),
+            RecordOutcome::Set("mod-2".into())
+        );
+        assert_eq!(
+            record_key("b", false, false, false, true, &azerty),
+            RecordOutcome::Set("mod-b".into())
+        );
+        // No US key lands on AZERTY's @ key: nothing stored could reach it.
+        assert_eq!(
+            record_key("@", false, false, false, true, &azerty),
             RecordOutcome::Ignored
         );
     }
@@ -1448,11 +1775,31 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_stash_shares_save_files_key_and_nothing_else() {
+        let keymap = KeymapConfig::default();
+        assert_eq!(keymap.get(ShortcutId::StashPrompt), "mod-s");
+        assert_eq!(keymap.get(ShortcutId::SaveFile), "mod-s");
+        assert_eq!(conflict_owner(&keymap, ShortcutId::StashPrompt, "mod-s"), None);
+        assert_eq!(conflict_owner(&keymap, ShortcutId::SaveFile, "mod-s"), None);
+        assert_eq!(
+            conflict_owner(&keymap, ShortcutId::StashPrompt, "mod-b"),
+            Some(ShortcutId::ToggleSidebar)
+        );
+        assert_eq!(
+            conflict_owner(&keymap, ShortcutId::ToggleSidebar, "mod-s"),
+            Some(ShortcutId::SaveFile)
+        );
+        assert_eq!(group(ShortcutId::StashPrompt), "Sessions");
+    }
+
+    #[test]
     fn conflicting_records_are_refused() {
         // godspeed parity: a combo bound elsewhere is refused at record time (the
         // helper names the owner) — conflicts never persist into the keymap.
         let keymap = KeymapConfig::default();
-        let RecordOutcome::Set(combo) = record_key("r", false, false, false, true) else {
+        let RecordOutcome::Set(combo) =
+            record_key("r", false, false, false, true, &KeyEquivalents::default())
+        else {
             panic!("expected Set");
         };
         assert_eq!(

@@ -39,10 +39,12 @@ pub const KIND_SPACES: &str = "spaces";
 pub const KIND_CHATS: &str = "chats";
 pub const KIND_SESSIONS: &str = "sessions";
 pub const KIND_PREFERENCES: &str = "preferences";
+pub const KIND_CONDUCTORS: &str = "conductors";
 
 /// Readiness only; membership and order live on individual pins.
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
 pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+mod conductors;
 mod sidebar_pins;
 mod sidebar_sections;
 
@@ -1328,6 +1330,33 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// Engine opt-in for delivering a delegated chat's terminal events to its
+    /// parent. This field stays outside `Chat` so older clients need no schema
+    /// changes.
+    pub fn set_chat_notify_parent(
+        &mut self,
+        chat_id: &str,
+        enabled: bool,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("notifyParent", json!(enabled))]),
+        );
+        Ok(true)
+    }
+
+    pub fn chat_notifies_parent(&self, chat_id: &str) -> Result<bool, DocError> {
+        Ok(self
+            .overlay_row(KIND_CHATS, chat_id)
+            .and_then(|row| row.fields.get("notifyParent").and_then(Value::as_bool))
+            .unwrap_or(false))
+    }
+
     pub fn set_chat_archived(&mut self, chat_id: &str, archived: bool) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -1466,6 +1495,75 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// Set or clear the chat's usage-limit marker (LWW per field like every
+    /// registry write). The host writes it when a turn hits a limit and
+    /// when recovery ends; any device may write a recovery choice.
+    pub fn set_chat_limit(
+        &mut self,
+        chat_id: &str,
+        limit: Option<&zeron_proto::ChatLimit>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        let value = match limit {
+            Some(limit) => serde_json::to_value(limit)?,
+            None => Value::Null,
+        };
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("limit", value)]),
+        );
+        Ok(true)
+    }
+
+    /// Settle, snooze or wake the chat (LWW as one field).
+    pub fn set_chat_lifecycle(
+        &mut self,
+        chat_id: &str,
+        lifecycle: &zeron_proto::ChatLifecycle,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("lifecycle", serde_json::to_value(lifecycle)?)]),
+        );
+        Ok(true)
+    }
+
+    /// New activity on a settled or snoozed chat brings it back to the
+    /// active list. False when it already was.
+    pub fn wake_chat(&mut self, chat_id: &str, now: DateTime<Utc>) -> Result<bool, DocError> {
+        let asleep = self
+            .chat(chat_id)?
+            .is_some_and(|chat| chat.lifecycle.state != zeron_proto::LifecycleState::Active);
+        if !asleep {
+            return Ok(false);
+        }
+        let active = zeron_proto::ChatLifecycle::new(zeron_proto::LifecycleState::Active, now);
+        self.set_chat_lifecycle(chat_id, &active)
+    }
+
+    /// Mark the chat unread everywhere: clear the synced seen marker.
+    pub fn clear_chat_seen(&mut self, chat_id: &str) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("lastSeenAt", Value::Null)]),
+        );
+        Ok(true)
+    }
+
     /// Host-side sidebar freshness: preview + timestamp of the latest message.
     pub fn set_chat_last_message(
         &mut self,
@@ -1514,6 +1612,12 @@ impl RegistryDoc {
         ]);
         self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
         Ok(())
+    }
+
+    pub fn session(&self, chat_id: &str) -> Option<Session> {
+        self.overlay_row(KIND_SESSIONS, chat_id)
+            .and_then(|row| row_to::<crate::workspace::RawSession>(&row))
+            .map(Session::from)
     }
 
     pub fn read_sessions(&self) -> Result<Vec<Session>, DocError> {
@@ -1672,6 +1776,15 @@ impl RegistryDoc {
                     ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
                     ("lastSeenAt", opt_ms(chat.last_seen_at)),
                     ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
+                    (
+                        "limit",
+                        chat.limit
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?
+                            .unwrap_or(Value::Null),
+                    ),
+                    ("lifecycle", serde_json::to_value(chat.lifecycle)?),
                 ]),
             );
         }

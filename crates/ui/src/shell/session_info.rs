@@ -1,5 +1,7 @@
-//! The session card: where this chat runs (device, project, branch), its
-//! side-chat actions, and the project's run actions, in one toggleable card.
+//! The session card: where this chat runs (device, project, branch), how much
+//! of its account's limits and its context window are used, and the
+//! project's run actions, with the lanes card (its side chats and subagents,
+//! see `session_lanes`) stacked under it, both behind one toggle.
 //! While the column has room, the card shows at its right on its own (until
 //! the user hides it), the transcript and composer shifting left as needed
 //! to clear it. Once clearing it would narrow the transcript, the card hides,
@@ -13,6 +15,8 @@ use crate::project_actions::{ProjectActionsStatus, action_icon};
 pub(super) const SESSION_CARD_WIDTH: f32 = 272.0;
 const SESSION_CARD_INSET: f32 = 12.0;
 const SESSION_CARD_GAP: f32 = 24.0;
+/// The gap between the session card and the lanes card under it.
+const SESSION_CARDS_GAP: f32 = 8.0;
 /// The transcript's own side gutters (its rows pad 48px each side).
 const TRANSCRIPT_GUTTER: f32 = 48.0;
 
@@ -27,6 +31,44 @@ pub(super) fn session_card_reserve(main: f32, transcript: f32) -> Option<f32> {
     // (main - reserve) / 2 + transcript / 2; keep it at `card_left - gap`.
     let reserve = (main + transcript - 2.0 * (card_left - SESSION_CARD_GAP)).max(0.0);
     (main - reserve - 2.0 * TRANSCRIPT_GUTTER >= transcript - 0.5).then_some(reserve)
+}
+
+/// The branch's diff over its base, for the branch row's `+N −M`: the
+/// Changes pane's *Branch changes* scope, kept without the pane. The
+/// `WatchCheckoutDiffs` stream only says when to re-capture: its checksum
+/// moves with the working tree and HEAD.
+#[derive(Default)]
+pub(super) struct SessionDiffs {
+    diffs: Vec<zeron_proto::CheckoutDiff>,
+    /// What the running watch targets: `None` the connected engine, else a
+    /// remote chat on its host (diffs are produced where the checkout lives).
+    target: Option<Option<crate::changes::RemoteDiffWatch>>,
+    _watch: Option<Task<()>>,
+    /// The comparison base per `device:cwd`, from `ListBranches`.
+    base: Option<(String, String)>,
+    /// `chat|cwd` the totals belong to, and those totals.
+    branch: Option<(String, (u32, u32))>,
+    /// `chat|cwd|checksum` last fetched (or in flight).
+    fetched: Option<String>,
+    _fetch: Option<Task<()>>,
+}
+
+impl SessionDiffs {
+    /// The working-tree diff's checksum for `chat`: a branch capture is
+    /// stale once it moves.
+    fn checksum(&self, chat: &zeron_proto::Chat) -> Option<String> {
+        crate::changes::resolve_diff(&self.diffs, chat).map(|diff| diff.checksum.clone())
+    }
+
+    /// The branch's line totals over its base; `None` while clean or unknown.
+    fn totals(&self, chat: &zeron_proto::Chat) -> Option<(u32, u32)> {
+        let context = format!("{}|{}", chat.id, chat.cwd.as_deref()?);
+        self.branch
+            .as_ref()
+            .filter(|(key, _)| *key == context)
+            .map(|&(_, totals)| totals)
+            .filter(|&(adds, dels)| adds + dels > 0)
+    }
 }
 
 /// A non-interactive card row: icon slot, label, optional trailing detail.
@@ -44,6 +86,121 @@ fn info_row(theme: &Theme, glyph: AnyElement, label: SharedString) -> gpui::Div 
         .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
+/// The session card's one-line usage-limit status. Pure.
+fn limit_summary(limit: &zeron_proto::ChatLimit, now: chrono::DateTime<Utc>) -> String {
+    use zeron_proto::LimitRecovery;
+    let Some(at) = limit.reset_at else {
+        return "Limited · reset time unknown".to_owned();
+    };
+    if at <= now {
+        return "Limited · the limit has reset".to_owned();
+    }
+    let time = at.with_timezone(&chrono::Local).format("%b %-d, %-I:%M %p");
+    match limit.recovery {
+        LimitRecovery::ResumeAtReset => format!("Limited · resumes {time}"),
+        LimitRecovery::Snoozed => format!("Snoozed until {time}"),
+        LimitRecovery::Ask => format!("Limited · resets {time}"),
+    }
+}
+
+/// One Usage row: a limit window of the chat's account, or its context
+/// window. `used` is `None` while the context window has no token count.
+#[derive(Debug, Clone, PartialEq)]
+struct UsageRow {
+    label: SharedString,
+    used: Option<f32>,
+    detail: SharedString,
+}
+
+/// The card's Usage rows: the account's windows (5-hour first), then the
+/// context window when the harness reports one. Pure.
+fn usage_rows(
+    account: Option<&zeron_proto::AgentAccount>,
+    context: Option<zeron_proto::ContextUsage>,
+    now: chrono::DateTime<Utc>,
+) -> Vec<UsageRow> {
+    let mut rows: Vec<UsageRow> = account
+        .map(crate::usage_cockpit::ordered_windows)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|window| UsageRow {
+            label: crate::usage_cockpit::window_label(window).into(),
+            used: Some(window.used_fraction.clamp(0.0, 1.0)),
+            detail: crate::usage_cockpit::window_summary(window, now).into(),
+        })
+        .collect();
+    if crate::context_usage::has_window(context) {
+        rows.push(UsageRow {
+            label: "Context".into(),
+            used: context
+                .and_then(zeron_proto::ContextUsage::fraction)
+                .map(|fraction| fraction.clamp(0.0, 1.0) as f32),
+            detail: crate::context_usage::details(context).into(),
+        });
+    }
+    rows
+}
+
+/// A Usage row: label, bar, percent used; hover for resets or tokens.
+fn usage_row(row: UsageRow, index: usize, theme: &Theme) -> AnyElement {
+    use crate::settings::accounts::{UsageLevel, usage_color, usage_level};
+    let level = row.used.map(usage_level);
+    let fill = level.map(|level| usage_color(level, theme));
+    div()
+        .id(("session-info-usage", index))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(24.0))
+        .px(px(9.0))
+        .rounded(px(5.0))
+        .text_size(crate::typography::ui_rems(12.0))
+        .hover(|style| style.bg(crate::theme::ink(0.05)))
+        .tooltip(crate::settings::widgets::text_tooltip(row.detail))
+        .child(
+            div()
+                .w(px(56.0))
+                .flex_none()
+                .truncate()
+                .text_color(theme.text_muted)
+                .child(row.label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h(px(4.0))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(theme.wash(0.08))
+                .children(row.used.zip(fill).filter(|(used, _)| *used > 0.0).map(
+                    |(used, fill)| {
+                        div()
+                            .h_full()
+                            .w(gpui::relative(used.max(0.015)))
+                            .rounded_full()
+                            .bg(fill.opacity(0.85))
+                    },
+                )),
+        )
+        .child(
+            div()
+                .w(px(34.0))
+                .flex_none()
+                .text_right()
+                .text_color(match level.zip(fill) {
+                    Some((UsageLevel::Normal, _)) => theme.text,
+                    Some((_, fill)) => fill,
+                    None => theme.text_muted,
+                })
+                .child(SharedString::from(row.used.map_or_else(
+                    || "—".to_owned(),
+                    |used| format!("{}%", (used * 100.0).round() as u32),
+                ))),
+        )
+        .into_any_element()
+}
+
 fn row_glyph(path: &'static str, theme: &Theme) -> AnyElement {
     icon(path)
         .size(px(15.0))
@@ -52,6 +209,157 @@ fn row_glyph(path: &'static str, theme: &Theme) -> AnyElement {
 }
 
 impl Shell {
+    /// Watch the selected chat's host for checkout diffs (idempotent per
+    /// host); it retries every 2s while the stream fails or ends.
+    fn ensure_session_diffs(&mut self, cx: &mut Context<Self>) {
+        let (target, engine) = {
+            let state = self.state.read(cx);
+            let Some(chat) = state.selected_chat_row() else {
+                return;
+            };
+            let target =
+                crate::changes::RemoteDiffWatch::of(chat, state.local_device_id.as_deref());
+            (target, state.engine().cloned())
+        };
+        if self.session_diffs.target.as_ref() == Some(&target) {
+            return;
+        }
+        // Engine still booting: the next render retries.
+        let Some(engine) = engine else {
+            return;
+        };
+        self.session_diffs.diffs.clear();
+        self.session_diffs.target = Some(target.clone());
+        self.session_diffs._watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if let Ok(mut rx) = engine
+                    .client()
+                    .subscribe(
+                        methods::WATCH_CHECKOUT_DIFFS,
+                        crate::changes::RemoteDiffWatch::params(target.as_ref()),
+                    )
+                    .await
+                {
+                    while let Some(value) = rx.recv().await {
+                        let alive = this.update(cx, |this, cx| {
+                            // Re-render (and so re-capture) only when the open
+                            // chat's checkout moves.
+                            let chat = this.state.read(cx).selected_chat_row().cloned();
+                            let checksum = |diffs: &SessionDiffs| {
+                                chat.as_ref().and_then(|chat| diffs.checksum(chat))
+                            };
+                            let before = checksum(&this.session_diffs);
+                            if crate::changes::apply_diff_frame(
+                                &mut this.session_diffs.diffs,
+                                value,
+                            ) && checksum(&this.session_diffs) != before
+                            {
+                                cx.notify();
+                            }
+                        });
+                        if alive.is_err() {
+                            return;
+                        }
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        }));
+    }
+
+    /// Capture `chat`'s branch diff over its base (idempotent per chat, cwd
+    /// and working-tree checksum). The base is the repo's default branch, as
+    /// the Changes pane presets it; the last totals stay while a re-capture
+    /// runs.
+    fn ensure_branch_totals(&mut self, chat: &zeron_proto::Chat, cx: &mut Context<Self>) {
+        let Some(cwd) = chat.cwd.clone() else {
+            return;
+        };
+        // Until the watch reports the checkout, there is nothing to refresh on.
+        let Some(checksum) = self.session_diffs.checksum(chat) else {
+            return;
+        };
+        let context = format!("{}|{cwd}", chat.id);
+        let key = format!("{context}|{checksum}");
+        if self.session_diffs.fetched.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let target = self
+            .session_diffs
+            .target
+            .clone()
+            .flatten()
+            .map(|watch| watch.device);
+        let repo = format!("{}:{cwd}", target.as_deref().unwrap_or("local"));
+        let known_base = self
+            .session_diffs
+            .base
+            .as_ref()
+            .filter(|(at, _)| *at == repo)
+            .map(|(_, base)| base.clone());
+        let current = chat.branch.clone();
+        self.session_diffs.fetched = Some(key.clone());
+        self.session_diffs._fetch = Some(cx.spawn(async move |this, cx| {
+            let with_target = |mut params: serde_json::Map<String, serde_json::Value>| {
+                if let Some(target) = &target {
+                    params.insert(
+                        "targetDeviceId".into(),
+                        serde_json::Value::String(target.clone()),
+                    );
+                }
+                serde_json::Value::Object(params)
+            };
+            let base = match known_base {
+                Some(base) => Some(base),
+                None => {
+                    let mut params = serde_json::Map::new();
+                    params.insert("repoPath".into(), serde_json::Value::String(cwd.clone()));
+                    engine
+                        .client()
+                        .call(methods::LIST_BRANCHES, with_target(params))
+                        .await
+                        .ok()
+                        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+                        .and_then(|branches| {
+                            crate::changes::default_base_ref(&branches, current.as_deref())
+                        })
+                }
+            };
+            let diff = match &base {
+                Some(base) => {
+                    let mut params = serde_json::Map::new();
+                    params.insert("cwd".into(), serde_json::Value::String(cwd.clone()));
+                    params.insert("mode".into(), "branch".into());
+                    params.insert("baseRef".into(), serde_json::Value::String(base.clone()));
+                    engine
+                        .client()
+                        .call(methods::GET_CHECKOUT_DIFF, with_target(params))
+                        .await
+                        .ok()
+                        .and_then(|value| {
+                            serde_json::from_value::<zeron_proto::CheckoutDiff>(value).ok()
+                        })
+                }
+                None => None,
+            };
+            this.update(cx, |this, cx| {
+                let diffs = &mut this.session_diffs;
+                if diffs.fetched.as_deref() != Some(key.as_str()) {
+                    return; // superseded by a chat switch or a newer checksum
+                }
+                if let Some(base) = base {
+                    diffs.base = Some((repo, base));
+                }
+                diffs.branch = diff.map(|diff| (context, (diff.additions, diff.deletions)));
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// The card's reserve at the main column's LIVE width (see
     /// [`session_card_reserve`]): while the sidebar or a pane animates, the
     /// settled width would move or hide the card ahead of the column.
@@ -101,9 +409,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// Show the card: beside the transcript when it fits there, else over it.
+    pub(super) fn show_session_info(&mut self, cx: &mut Context<Self>) {
+        if !self.session_info_fits(cx) {
+            self.session_info_overlay = true;
+        } else if self.settings.session_info_hidden {
+            self.settings.session_info_hidden = false;
+            self.schedule_save(cx);
+        }
+        cx.notify();
+    }
+
     /// Dismiss the card floating over the transcript; one shown beside it
     /// stays put.
-    fn close_session_info_overlay(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_session_info_overlay(&mut self, cx: &mut Context<Self>) {
         if self.session_info_overlay {
             self.session_info_overlay = false;
             cx.notify();
@@ -114,7 +433,8 @@ impl Shell {
     /// it), its reveal, 0 (hidden) → 1 (shown), and the room the transcript
     /// holds free for it. The reveal eases on the shell's resize clock
     /// whenever the card shows or hides, by toggle or by the column crossing
-    /// the fit, and the reserve eases with it.
+    /// the fit, and the reserve eases with it. A switch between chats lands
+    /// it directly, with the destination's panels.
     pub(super) fn session_info_frame(&mut self, has_selection: bool, cx: &App) -> (bool, f32, f32) {
         let reserve = self.session_info_reserve(cx);
         if let Some(reserve) = reserve {
@@ -127,11 +447,13 @@ impl Shell {
             self.session_info_docked = reserve.is_some();
         }
         let target = if shown { 1.0 } else { 0.0 };
-        if shown != self.session_info_shown {
+        if std::mem::take(&mut self.session_info_snap) {
+            self.session_info_tween = None;
+        } else if shown != self.session_info_shown {
             let from = self.eval_tween(self.session_info_tween, 1.0 - target);
             self.session_info_tween = Some(WidthTween::new(from, target));
-            self.session_info_shown = shown;
         }
+        self.session_info_shown = shown;
         let reveal = self.eval_tween(self.session_info_tween, target);
         // Hiding as the column stops fitting, the card keeps its docked look
         // and the transcript eases back from the last room it held.
@@ -154,6 +476,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if reveal <= 0.001 {
+            // Nothing shows the totals: stop streaming every checkout's patch.
+            self.session_diffs = SessionDiffs::default();
             return None;
         }
         let theme = Theme::of(cx).for_popup();
@@ -211,37 +535,109 @@ impl Shell {
             None => info_row(&theme, row_glyph(icons::HOME, &theme), "No project".into())
                 .into_any_element(),
         };
+        self.ensure_session_diffs(cx);
+        self.ensure_branch_totals(&chat, cx);
+        let totals = self.session_diffs.totals(&chat);
         let branch_row = branch.map(|branch| {
             info_row(&theme, row_glyph(icons::GIT_BRANCH, &theme), branch.clone())
                 .id("session-info-branch")
                 .tooltip(crate::settings::widgets::text_tooltip(branch))
+                // What the branch adds over its base; it opens that diff.
+                .children(totals.map(|(adds, dels)| {
+                    let stat = |text: String, color: gpui::Hsla| {
+                        div()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(11.0))
+                            .text_color(color)
+                            .child(SharedString::from(text))
+                    };
+                    div()
+                        .id("session-info-diff")
+                        .debug_selector(|| "session-info-diff".into())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(5.0))
+                        .mr(px(-5.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(crate::theme::ink(0.08)))
+                        .tooltip(crate::settings::widgets::text_tooltip("Branch changes"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_session_info_overlay(cx);
+                            this.add_branch_diff_surface(window, cx);
+                        }))
+                        .child(stat(format!("+{adds}"), crate::changes::add_color(&theme)))
+                        .child(stat(format!("−{dels}"), crate::changes::del_color(&theme)))
+                }))
+        });
+        // Stopped on a usage limit: when it resets, and whether it resumes.
+        let limit_row = chat.limit.as_ref().map(|limit| {
+            let label: SharedString = limit_summary(limit, now).into();
+            info_row(
+                &theme,
+                icon(icons::CLOCK_CIRCLE)
+                    .size(px(15.0))
+                    .text_color(theme.limited)
+                    .into_any_element(),
+                label.clone(),
+            )
+            .id("session-info-limit")
+            .tooltip(crate::settings::widgets::text_tooltip(label))
         });
 
-        // ── This conversation.
-        let busy = self.side_chat_creating;
-        let side_chat = popover::picker_row(&theme, false, false, "session-info-side-chat")
-            .id("session-info-side-chat")
-            .debug_selector(|| "session-info-side-chat".into())
-            .when(busy, |row| row.opacity(0.5))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.close_session_info_overlay(cx);
-                this.create_child_chat(None, cx)
-            }))
-            .child(popover::picker_icon_slot(row_glyph(icons::PLUS, &theme)))
-            .child(div().flex_1().child("New side chat"));
-        let fork = popover::picker_row(&theme, false, false, "session-info-fork")
-            .id("session-info-fork")
-            .debug_selector(|| "session-info-fork".into())
-            .when(busy, |row| row.opacity(0.5))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.close_session_info_overlay(cx);
-                this.create_side_chat(cx)
-            }))
-            .child(popover::picker_icon_slot(row_glyph(icons::FORK, &theme)))
-            .child(div().flex_1().child("Fork chat"));
+        // ── How much of the account's limits and the context it has used.
+        let account = chat.config.as_ref().and_then(|config| {
+            let target = (!local).then(|| chat.device_id.clone());
+            let snapshot = cx
+                .try_global::<crate::settings::accounts::AccountsSnapshotCache>()?
+                .0
+                .get(&target)?;
+            crate::account_usage::active_account(snapshot, config.harness).cloned()
+        });
+        let context = self.state.read(cx).context_usage;
+        let usage_rows = usage_rows(account.as_ref(), context, now);
+        let usage = (!usage_rows.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(popover::MENU_GAP))
+                .child(popover::picker_divider())
+                .child(popover::menu_heading(&theme, "Usage"))
+                .children(
+                    usage_rows
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, row)| usage_row(row, index, &theme)),
+                )
+        });
+
+        let worktree = self.render_session_info_worktree(&theme, cx);
+
+        // ── Turn it into a zoomie.
+        let schedule_chat = chat.id.clone();
+        let schedule = chat.parent_chat_id.is_none().then(|| {
+            popover::picker_row(&theme, false, false, "session-info-schedule")
+                .id("session-info-schedule")
+                .debug_selector(|| "session-info-schedule".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.close_session_info_overlay(cx);
+                    this.convert_chat_to_zoomie(schedule_chat.clone(), cx);
+                }))
+                .child(popover::picker_icon_slot(row_glyph(icons::FAST_TIER, &theme)))
+                .child("Run this on a schedule…")
+        });
 
         // ── The project's run actions.
         let actions = self.render_session_info_actions(&theme, cx);
+
+        // ── What runs alongside it.
+        // It stops at half the window's height, however much runs.
+        let lanes_height = self.viewport_height / 2.0;
+        let lanes = self.render_session_lanes(&chat, !docked, lanes_height, &theme, cx);
 
         let body = div()
             .id("session-info-body")
@@ -256,13 +652,18 @@ impl Shell {
             .child(device_row)
             .child(project_row)
             .children(branch_row)
-            .child(popover::picker_divider())
-            .child(side_chat)
-            .child(fork)
+            .children(limit_row)
+            .children(usage)
+            .children(worktree)
+            .children(schedule)
             .children(actions);
 
+        // The session card keeps its height; only the lanes under it give.
         let card = div()
             .w(px(SESSION_CARD_WIDTH))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
             .rounded(px(popover::CARD_RADIUS))
             .overflow_hidden()
             .border_1()
@@ -270,6 +671,8 @@ impl Shell {
             .bg(popover::surface_bg(&theme))
             .when(!docked && !theme.is_frost(), |card| card.shadow_lg())
             .child(body);
+        let frosted =
+            |card| crate::frost::frosted(popover::CARD_RADIUS, crate::frost::MENU_BLUR, card);
 
         // Docked, the card slides in from the right beside the column;
         // floating, it drops in from just above. Either way it is placed from
@@ -287,6 +690,12 @@ impl Shell {
                 .absolute()
                 .top(px(Theme::TITLEBAR_HEIGHT + 12.0 + dy))
                 .right(px(SESSION_CARD_INSET - dx))
+                // The lanes card scrolls inside what the session card leaves
+                // it below the titlebar.
+                .max_h(px(max_height.max(240.0)))
+                .flex()
+                .flex_col()
+                .gap(px(SESSION_CARDS_GAP))
                 .opacity(ease)
                 .occlude()
                 // Over the transcript it is a popover: a press elsewhere, or
@@ -296,11 +705,8 @@ impl Shell {
                         cx.listener(|this, _, _, cx| this.close_session_info_overlay(cx)),
                     )
                 })
-                .child(crate::frost::frosted(
-                    popover::CARD_RADIUS,
-                    crate::frost::MENU_BLUR,
-                    card,
-                ))
+                .child(frosted(card.into_any_element()))
+                .child(frosted(lanes))
                 .into_any_element(),
         )
     }
@@ -443,6 +849,7 @@ impl Shell {
         if let Some(issue) = snapshot.project_file_issue.clone() {
             rows.push(note(issue.into(), theme.text_muted));
         }
+        rows.push(self.render_environment_entry(theme, cx));
         rows.push(
             popover::picker_row(theme, false, false, "session-info-add-action")
                 .id("session-info-add-action")
@@ -461,6 +868,57 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(windows: &[(&str, f32)]) -> zeron_proto::AgentAccount {
+        serde_json::from_value(serde_json::json!({
+            "id": "claude-1",
+            "harness": HarnessId::ClaudeCode,
+            "email": null,
+            "planLabel": null,
+            "active": true,
+            "switchable": true,
+            "usageWindows": windows
+                .iter()
+                .map(|(label, used)| zeron_proto::AgentUsageWindow {
+                    label: (*label).into(),
+                    used_fraction: *used,
+                    resets_at: None,
+                })
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn usage_lists_the_account_windows_five_hour_first_then_context() {
+        let account = account(&[("week", 0.3), ("session", 1.4)]);
+        let context = zeron_proto::ContextUsage {
+            tokens: Some(50_000),
+            window: Some(200_000),
+        };
+        let rows = usage_rows(Some(&account), Some(context), Utc::now());
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_ref()).collect();
+        assert_eq!(labels, ["5-hour", "Weekly", "Context"]);
+        assert_eq!(rows[0].used, Some(1.0));
+        assert_eq!(rows[2].used, Some(0.25));
+        assert!(rows[2].detail.contains("150,000 tokens remaining"));
+    }
+
+    #[test]
+    fn context_shows_only_with_a_reported_window() {
+        let no_window = zeron_proto::ContextUsage {
+            tokens: Some(1_200),
+            window: None,
+        };
+        assert!(usage_rows(None, Some(no_window), Utc::now()).is_empty());
+        let waiting = zeron_proto::ContextUsage {
+            tokens: None,
+            window: Some(200_000),
+        };
+        let rows = usage_rows(None, Some(waiting), Utc::now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].used, None);
+    }
 
     #[test]
     fn a_wide_column_keeps_the_transcript_centered_beside_the_card() {

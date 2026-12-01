@@ -11,3 +11,6 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 pulldown-cmark.workspace = true
+sha2.workspace = true
+# The preview tools' URL policy (`preview_agent`).
+url = "2"

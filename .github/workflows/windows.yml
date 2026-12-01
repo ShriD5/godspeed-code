@@ -47,7 +47,9 @@ jobs:
   # run in parallel. Together they run exactly the commands the single job ran.
   ui-tests:
     runs-on: windows-2022
-    timeout-minutes: 45
+    # A cold cache (first run, or any branch other than main, which alone saves it) needs ~45-60
+    # minutes of release build before the tests start.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/windows-ci-setup
@@ -67,7 +69,9 @@ jobs:
   # build what they need in parallel instead of one job building them in turn.
   harness-app-tests:
     runs-on: windows-2022
-    timeout-minutes: 45
+    # A cold cache (first run, or any branch other than main, which alone saves it) needs ~45-60
+    # minutes of release build before the tests start.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/windows-ci-setup
@@ -80,7 +84,9 @@ jobs:
 
   engine-tests:
     runs-on: windows-2022
-    timeout-minutes: 45
+    # A cold cache (first run, or any branch other than main, which alone saves it) needs ~45-60
+    # minutes of release build before the tests start.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/windows-ci-setup
@@ -98,7 +104,9 @@ jobs:
 
   app:
     runs-on: windows-2022
-    timeout-minutes: 45
+    # A cold cache (first run, or any branch other than main, which alone saves it) needs ~45-60
+    # minutes of release build before the tests start.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/windows-ci-setup

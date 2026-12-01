@@ -113,6 +113,7 @@ impl Suite {
 
     fn request(&self, prompt: &str) -> RunRequest {
         RunRequest {
+            instance: None,
             mcp: None,
             prompt: prompt.into(),
             harness: Some(self.id),
@@ -126,6 +127,7 @@ impl Suite {
             worktree: None,
             resume: None,
             access: None,
+            env: Default::default(),
         }
     }
 
@@ -188,6 +190,7 @@ impl Suite {
             .set_chat_config(
                 &id,
                 &ChatConfig {
+                    instance: None,
                     harness: self.id,
                     model: self.model.clone(),
                     reasoning: None,
@@ -1179,6 +1182,7 @@ fn send_to(core: &EngineCore, request: RunRequest) {
 
 fn restart_request(name: &str, cwd: &str, prompt: &str) -> RunRequest {
     RunRequest {
+        instance: None,
         mcp: None,
         prompt: prompt.into(),
         harness: Some(harness(name).0),
@@ -1192,6 +1196,7 @@ fn restart_request(name: &str, cwd: &str, prompt: &str) -> RunRequest {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     }
 }
 
@@ -1276,6 +1281,7 @@ async fn restart_durability() {
         .set_chat_config(
             RESTART_CHAT,
             &ChatConfig {
+                instance: None,
                 harness: id,
                 model: std::env::var("GODSPEED_TEST_MODEL").ok(),
                 reasoning: None,

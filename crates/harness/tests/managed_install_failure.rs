@@ -46,6 +46,7 @@ async fn silent_npm_enoent_death_surfaces_decoded_error() {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: "hi".into(),
         harness: None,
@@ -59,6 +60,7 @@ async fn silent_npm_enoent_death_surfaces_decoded_error() {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
 
     let err = match harness.run(request, controls).await {

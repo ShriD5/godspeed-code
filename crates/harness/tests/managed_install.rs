@@ -37,6 +37,7 @@ async fn managed_install_reaches_session_started() {
         turn: Default::default(),
     };
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt: "say the word ok and stop".into(),
         harness: None,
@@ -50,6 +51,7 @@ async fn managed_install_reaches_session_started() {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
 
     let mut stream = tokio::time::timeout(

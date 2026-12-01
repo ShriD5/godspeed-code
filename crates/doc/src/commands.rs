@@ -349,6 +349,7 @@ mod tests {
 
     fn run_request() -> RunRequest {
         RunRequest {
+            instance: None,
             mcp: None,
             prompt: "hello".into(),
             harness: None,
@@ -362,6 +363,7 @@ mod tests {
             worktree: None,
             resume: None,
             access: None,
+            env: Default::default(),
         }
     }
 }

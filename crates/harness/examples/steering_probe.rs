@@ -42,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let (steer, steering) = mpsc::channel(64);
     let interrupt = CancellationToken::new();
     let request = RunRequest {
+        instance: None,
         mcp: None,
         prompt,
         harness: None,
@@ -55,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         worktree: None,
         resume: None,
         access: None,
+        env: Default::default(),
     };
     let controls = RunControls {
         realtime: None,

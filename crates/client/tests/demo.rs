@@ -62,15 +62,46 @@ fn front_page_mirrors_the_desktop_sidebar() {
     assert_eq!(
         ids(&ws.front.recent),
         [
+            "chat-conductor",
             "chat-visuals",
             "chat-cjk",
             "chat-home",
             "chat-deploy",
+            "chat-limited",
             "chat-blog"
         ]
     );
     assert_eq!(ids(&ws.archived), ["chat-oklch", "chat-presence"]);
+    // Settled and snoozed chats leave the active lists for their shelves.
+    assert_eq!(ids(&ws.snoozed), ["chat-snoozed"]);
+    assert_eq!(ids(&ws.settled), ["chat-settled"]);
+    let limited = ws.session("chat-limited").unwrap();
+    assert_eq!(limited.indicator, ChatIndicator::Limited);
+    let limit = limited.limit.as_ref().unwrap();
+    assert_eq!(limit.window.as_deref(), Some("5-hour"));
+    assert!(limit.reset_at_ms.is_some());
     assert_eq!(ids(ws.children("chat-veil")), ["chat-side"]);
+    // The conductor's sub-agents, most recent first; the grandchild hangs
+    // off its own parent.
+    assert_eq!(
+        ids(ws.children("chat-conductor")),
+        [
+            "chat-sub-sync",
+            "chat-sub-ui",
+            "chat-sub-tests",
+            "chat-sub-docs"
+        ]
+    );
+    assert_eq!(ids(ws.children("chat-sub-sync")), ["chat-sub-probe"]);
+    let indicator = |id: &str| ws.session(id).unwrap().indicator;
+    assert_eq!(indicator("chat-sub-ui"), ChatIndicator::AwaitingApproval);
+    assert_eq!(indicator("chat-sub-sync"), ChatIndicator::Working);
+    assert_eq!(indicator("chat-sub-tests"), ChatIndicator::Completed);
+    assert_eq!(indicator("chat-sub-docs"), ChatIndicator::Errored);
+    assert_eq!(
+        ws.session("chat-sub-tests").unwrap().device_name.as_deref(),
+        Some("hetzner-01")
+    );
 
     let veil = ws.session("chat-veil").unwrap();
     assert_eq!(veil.indicator, ChatIndicator::Working);
@@ -109,8 +140,14 @@ fn front_page_mirrors_the_desktop_sidebar() {
     assert_eq!(clone.group_name, "godspeed");
     assert_eq!(clone.color_index, godspeed.color_index);
     let cjk = ws.session("chat-cjk").unwrap();
-    assert_eq!(cjk.project.as_ref().unwrap().color_index, godspeed.color_index);
-    assert_ne!(ws.project("space-edge").unwrap().group_key, godspeed.group_key);
+    assert_eq!(
+        cjk.project.as_ref().unwrap().color_index,
+        godspeed.color_index
+    );
+    assert_ne!(
+        ws.project("space-edge").unwrap().group_key,
+        godspeed.group_key
+    );
     assert_eq!(ids(&ws.projectless), ["chat-visuals", "chat-home"]);
     assert!(ws.devices.iter().any(|d| d.is_self && d.id == "ios-test"));
     assert!(!ws.device("dev-studio").unwrap().online);
@@ -143,6 +180,49 @@ fn sidebar_writes_reorder_the_front_page() {
     let later = ws.front.sections.iter().find(|s| s.id == section).unwrap();
     assert_eq!(ids(&later.sessions), ["chat-deploy"]);
     assert!(!ids(&ws.front.recent).contains(&"chat-deploy"));
+    // A section lists its members in their placed order, as desktop does,
+    // and a placement out of Pinned unpins.
+    let members = |client: &Client| {
+        let ws = client.workspace();
+        ids(&ws
+            .front
+            .sections
+            .iter()
+            .find(|s| s.id == section)
+            .unwrap()
+            .sessions)
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    };
+    client
+        .place_session(
+            "chat-home",
+            Some(section.clone()),
+            None,
+            Some("chat-deploy".into()),
+        )
+        .unwrap();
+    assert_eq!(members(&client), ["chat-home", "chat-deploy"]);
+    assert!(!ids(&client.workspace().front.pinned).contains(&"chat-home"));
+    client
+        .place_session(
+            "chat-home",
+            Some(section.clone()),
+            Some("chat-deploy".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(members(&client), ["chat-deploy", "chat-home"]);
+    // A drop into Pinned lands between its neighbours.
+    client
+        .pin_session_at("chat-home", None, Some("chat-picker".into()))
+        .unwrap();
+    assert_eq!(
+        ids(&client.workspace().front.pinned),
+        ["chat-home", "chat-picker"]
+    );
+    assert_eq!(members(&client), ["chat-deploy"]);
     client.set_section_collapsed(&section, true).unwrap();
     client.rename_section(&section, "Someday").unwrap();
     let ws = client.workspace();
@@ -555,4 +635,89 @@ fn sends_to_an_offline_host_park_as_queued_not_working() {
     let row = client.workspace().session("chat-blog").unwrap().clone();
     assert_eq!(row.send_state, Some(zeron_client::SendState::Queued));
     assert_eq!(row.host_indicator, ChatIndicator::Idle);
+}
+
+#[test]
+fn inbox_merges_hosts_in_risk_order_and_answers_hide_items() {
+    let (client, _dir) = demo(fast());
+    let view = client.attention();
+    let order: Vec<&str> = view.items.iter().map(|e| e.item.id.as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            "approval:chat-veil:r1",
+            "chat:chat-picker",
+            "approval:chat-ios-scroll:r2",
+            // A sub-agent's approval reaches the inbox like any other.
+            "approval:chat-sub-ui:r5",
+            // Same band: oldest first.
+            "approval:chat-home:r4",
+            "approval:chat-tabs:r3",
+            "chat:chat-errored",
+            "chat:chat-limited",
+        ]
+    );
+    assert_eq!(view.low_risk_count(), 2);
+    let rt = zeron_client::runtime::shared();
+    rt.block_on(client.respond_attention("dev-mac", "approval:chat-veil:r1", true))
+        .unwrap();
+    assert!(
+        !client
+            .attention()
+            .items
+            .iter()
+            .any(|e| e.item.id == "approval:chat-veil:r1")
+    );
+    let batch = rt.block_on(client.approve_low_risk());
+    assert_eq!(batch.approved, 2);
+    assert_eq!(client.attention().low_risk_count(), 0);
+    rt.block_on(client.dismiss_attention("dev-vps", "chat:chat-errored"))
+        .unwrap();
+    assert_eq!(client.attention().items.len(), 4);
+}
+
+#[test]
+fn archived_sub_sessions_leave_their_parent() {
+    let (client, _dir) = demo(fast());
+    client.archive_session("chat-sub-docs").unwrap();
+    let ws = client.workspace();
+    assert_eq!(
+        ids(ws.children("chat-conductor")),
+        ["chat-sub-sync", "chat-sub-ui", "chat-sub-tests"]
+    );
+    // Still reachable by id (an inbox row or a notification may open it).
+    assert!(ws.session("chat-sub-docs").unwrap().archived);
+}
+
+#[test]
+fn lifecycle_moves_chats_between_the_active_list_and_the_shelves() {
+    let (client, _dir) = demo(fast());
+    client
+        .set_lifecycle("chat-deploy", zeron_client::Lifecycle::Settled)
+        .unwrap();
+    let ws = client.workspace();
+    assert!(!ids(&ws.front.recent).contains(&"chat-deploy"));
+    assert!(ids(&ws.settled).contains(&"chat-deploy"));
+    client
+        .set_lifecycle("chat-snoozed", zeron_client::Lifecycle::Active)
+        .unwrap();
+    assert!(ids(&client.workspace().front.recent).contains(&"chat-snoozed"));
+    let rt = zeron_client::runtime::shared();
+    rt.block_on(client.set_limit_recovery(
+        "chat-limited",
+        zeron_proto::LimitRecoveryAction::Resume,
+        None,
+    ))
+    .unwrap();
+    let limit = client
+        .workspace()
+        .session("chat-limited")
+        .unwrap()
+        .limit
+        .clone()
+        .unwrap();
+    assert_eq!(
+        limit.recovery,
+        zeron_client::LimitRecoveryMode::ResumeAtReset
+    );
 }

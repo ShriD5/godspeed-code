@@ -1,6 +1,6 @@
 //! Pull requests opened from a chat — a transcript link or a sidebar badge —
 //! as tabs in the focused session's right pane, so several can sit beside
-//! one conversation.
+//! one conversation: Godspeed's own view, or a Browser tab when Settings asks.
 
 use super::*;
 use crate::pull_request_detail::PullRequestDetailPage;
@@ -76,6 +76,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Open `url` in a new Browser tab in the focused session's pane. Browser
+    /// tabs belong to a session, so without one on screen (the board, the
+    /// new-session canvas) the pull request opens in the default browser.
+    pub(super) fn browse_chat_pull_request(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_pull_requests_available() {
+            cx.open_url(&url);
+            return;
+        }
+        self.set_surfaces_open(true, cx);
+        self.add_browser_surface(Some(url), window, cx);
+    }
+
     /// The device a chat's pull request is read from: the one named, else
     /// the focused session's; `None` when that is this device.
     pub(super) fn chat_pull_request_device(
@@ -129,5 +146,25 @@ impl Shell {
                 .child(div().flex_1().min_h_0().child(page))
                 .into_any_element(),
         )
+    }
+}
+
+/// The demo recording opens a pull request beside the chat, filled in.
+#[cfg(feature = "demo-fixture")]
+impl Shell {
+    pub fn fixture_demo_pull_request(
+        &mut self,
+        detail: zeron_proto::ChangeRequestDetail,
+        merge_options: zeron_proto::pull_request_actions::ChangeRequestMergeOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = detail.url.clone();
+        self.open_chat_pull_request(url, None, window, cx);
+        if let Some(tab) = self.chat_pull_requests.get(&self.chat_pull_request_seq) {
+            tab.page.update(cx, |page, cx| {
+                page.fixture_demo_detail(detail, merge_options, cx)
+            });
+        }
     }
 }
