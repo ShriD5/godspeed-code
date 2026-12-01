@@ -88,11 +88,16 @@ impl AccessMode {
 
     /// Whether an agent running in this mode could do what `approval` asks
     /// without asking — the bar for an orchestrating agent approving it on
-    /// another chat's behalf.
-    pub fn covers(self, approval: &ApprovalRequest) -> bool {
+    /// another chat's behalf. `workspace` is the asking chat's folder: the
+    /// edit modes only let edits inside it through, so an edit is covered
+    /// only when every path it names resolves under `workspace` (and outside
+    /// `.git`, whose config can run programs).
+    pub fn covers(self, approval: &ApprovalRequest, workspace: Option<&str>) -> bool {
         match self {
             Self::FullAccess => true,
-            Self::AutoAcceptEdits | Self::Auto => approval.kind.is_edit(),
+            Self::AutoAcceptEdits | Self::Auto => {
+                approval.kind.is_edit() && approval.edits_stay_inside(workspace)
+            }
             Self::Supervised => false,
         }
     }
@@ -312,6 +317,45 @@ impl ApprovalRequest {
         self
     }
 
+    /// Every path this request names lies inside `workspace` and outside
+    /// its `.git` directory. Relative paths resolve against the request's
+    /// `cwd`, else the workspace; `..` is resolved lexically. No paths, or
+    /// no workspace, is not inside anything.
+    pub fn edits_stay_inside(&self, workspace: Option<&str>) -> bool {
+        let Some(root) = workspace
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .and_then(|w| normalize_path(std::path::Path::new(w)))
+        else {
+            return false;
+        };
+        if !root.is_absolute() || self.paths.is_empty() {
+            return false;
+        }
+        let base = self
+            .cwd
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|cwd| cwd.is_absolute())
+            .unwrap_or(&root)
+            .to_path_buf();
+        self.paths.iter().all(|path| {
+            let path = std::path::Path::new(path.trim());
+            let joined = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.join(path)
+            };
+            normalize_path(&joined).is_some_and(|resolved| {
+                resolved.strip_prefix(&root).is_ok_and(|rest| {
+                    !rest
+                        .components()
+                        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+                })
+            })
+        })
+    }
+
     /// The question this request rides. Its options are the decision labels,
     /// so a client without approval support can still answer it.
     pub fn into_question(self, id: impl Into<String>) -> UserInputQuestion {
@@ -389,6 +433,25 @@ fn truncate_marked(text: &mut String, max: usize) {
     text.push_str("\n… (truncated)");
 }
 
+/// Resolve `.` and `..` without touching the filesystem. `None` when `..`
+/// climbs past the root.
+fn normalize_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() || out.as_os_str().is_empty() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,12 +484,45 @@ mod tests {
             AccessMode::Supervised.at_most(AccessMode::FullAccess),
             AccessMode::Supervised
         );
-        let edit = ApprovalRequest::new(ApprovalKind::FileChange, "Edit a.rs");
+        let mut edit = ApprovalRequest::new(ApprovalKind::FileChange, "Edit a.rs");
+        edit.paths = vec!["/repo/src/a.rs".into()];
         let command = ApprovalRequest::new(ApprovalKind::Command, "Run make");
-        assert!(AccessMode::AutoAcceptEdits.covers(&edit));
-        assert!(!AccessMode::AutoAcceptEdits.covers(&command));
-        assert!(AccessMode::FullAccess.covers(&command));
-        assert!(!AccessMode::Supervised.covers(&edit));
+        let ws = Some("/repo");
+        assert!(AccessMode::AutoAcceptEdits.covers(&edit, ws));
+        assert!(AccessMode::Auto.covers(&edit, ws));
+        assert!(!AccessMode::AutoAcceptEdits.covers(&command, ws));
+        assert!(AccessMode::FullAccess.covers(&command, ws));
+        assert!(!AccessMode::Supervised.covers(&edit, ws));
+    }
+
+    /// The edit modes let edits inside the workspace through, so approving
+    /// an edit outside it (or of the repo's `.git`) is past their reach.
+    #[test]
+    fn edits_outside_the_workspace_are_not_covered() {
+        let edit = |paths: &[&str], cwd: Option<&str>| {
+            let mut request = ApprovalRequest::new(ApprovalKind::FileChange, "Edit");
+            request.paths = paths.iter().map(|p| p.to_string()).collect();
+            request.cwd = cwd.map(str::to_owned);
+            request
+        };
+        let mode = AccessMode::AutoAcceptEdits;
+        let ws = Some("/repo");
+        assert!(mode.covers(&edit(&["/repo/a.rs", "src/b.rs"], None), ws));
+        assert!(mode.covers(&edit(&["b.rs"], Some("/repo/src")), ws));
+        assert!(mode.covers(&edit(&["/repo/./src/../a.rs"], None), ws));
+        assert!(!mode.covers(&edit(&["/etc/hosts"], None), ws));
+        assert!(!mode.covers(&edit(&["/repo/a.rs", "/home/u/.zshrc"], None), ws));
+        assert!(!mode.covers(&edit(&["../outside.rs"], None), ws));
+        assert!(!mode.covers(&edit(&["/repo/../repo2/a.rs"], None), ws));
+        assert!(!mode.covers(&edit(&["/repository/a.rs"], None), ws));
+        assert!(!mode.covers(&edit(&["/repo/.git/config"], None), ws));
+        assert!(!mode.covers(&edit(&["/repo/sub/.git/hooks/pre-commit"], None), ws));
+        // Nothing to check against is not inside.
+        assert!(!mode.covers(&edit(&[], None), ws));
+        assert!(!mode.covers(&edit(&["/repo/a.rs"], None), None));
+        assert!(!mode.covers(&edit(&["/repo/a.rs"], None), Some("relative")));
+        // Full access still covers everything.
+        assert!(AccessMode::FullAccess.covers(&edit(&["/etc/hosts"], None), ws));
     }
 
     #[test]
