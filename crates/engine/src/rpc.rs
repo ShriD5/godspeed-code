@@ -54,6 +54,7 @@
 //! handlers stay transport-agnostic. This includes the workspace file surface,
 //! whose checkout always lives on the routed target device.
 
+pub mod agent_limits;
 mod agents;
 mod attention;
 mod pull_requests;
@@ -2590,6 +2591,14 @@ impl RpcService for EngineRpc {
     }
 
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        // An agent's own MCP server: enforce its chat's limits here, before
+        // anything is handled or forwarded (see `agent_limits`).
+        let params = match zeron_rpc::current_caller() {
+            zeron_rpc::Caller::Chat(caller) => {
+                self.enforce_agent_limits(&caller, method, params)?
+            }
+            zeron_rpc::Caller::Owner => params,
+        };
         // Device-addressed routing: forward calls that target another device over its
         // relay. The target compares the id to its own, so forwards cannot loop.
         if forwardable(method)
