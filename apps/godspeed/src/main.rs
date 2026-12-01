@@ -293,7 +293,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Command::Sync) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(sync_cli(engine_config_from_env().ipc_port))
+            runtime.block_on(sync_cli(&engine_config_from_env()))
         }
         Some(Command::Mcp) => {
             // One bridge per agent session, and it only relays: stdio
@@ -305,7 +305,9 @@ fn main() -> anyhow::Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            runtime.block_on(zeron_mcp::run(zeron_mcp::McpConfig::from_env()))
+            runtime.block_on(zeron_mcp::run(zeron_mcp::McpConfig::from_env(
+                &paths::data_dir(),
+            )))
         }
         #[cfg(target_os = "linux")]
         Some(Command::Appshot) => {
@@ -321,7 +323,7 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("unknown import source: {source}"))?;
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(import_cli::import(
-                engine_config_from_env().ipc_port,
+                &engine_config_from_env(),
                 source,
                 dry_run,
                 projects,
@@ -410,6 +412,19 @@ fn engine_config_from_env() -> zeron_engine::EngineConfig {
     }
 }
 
+/// Dial the running engine's IPC port as this install's owner: the token in
+/// the data dir proves who we are, and the engine's reply proves it is ours.
+pub(crate) async fn connect_engine(
+    config: &zeron_engine::EngineConfig,
+) -> anyhow::Result<zeron_rpc::RpcClient> {
+    let secret = zeron_rpc::IpcSecret::load(&config.data_dir)?;
+    Ok(zeron_rpc::connect_ws(
+        &format!("ws://127.0.0.1:{}", config.ipc_port),
+        &zeron_rpc::IpcCredential::Owner(secret),
+    )
+    .await?)
+}
+
 /// `GODSPEED_HARNESS` (kebab-case id) picks the default harness for chats without a
 /// config row — `mock` powers the e2e smoke; default `claude-code`.
 fn harness_from_env() -> zeron_engine::HarnessId {
@@ -430,14 +445,11 @@ fn harness_from_env() -> zeron_engine::HarnessId {
 /// `godspeed sync`: dial the running engine's IPC and print per-room sync state.
 /// The introspection surface every 2026-08 incident was missing — "is this
 /// device's workspace room actually receiving?" as a one-liner.
-async fn sync_cli(ipc_port: u16) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no engine listening on 127.0.0.1:{ipc_port} ({e}) — is godspeed running?"
-            )
-        })?;
+async fn sync_cli(config: &zeron_engine::EngineConfig) -> anyhow::Result<()> {
+    let ipc_port = config.ipc_port;
+    let client = connect_engine(config).await.map_err(|e| {
+        anyhow::anyhow!("can't reach the engine on 127.0.0.1:{ipc_port} ({e}) — is godspeed running?")
+    })?;
     let status = client
         .call(zeron_rpc::methods::SYNC_STATUS, serde_json::json!({}))
         .await

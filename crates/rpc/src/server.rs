@@ -11,12 +11,26 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
+use crate::auth::{Caller, IpcSecret, ServerChallenge, with_caller};
 use crate::{ClientFrame, RpcError, RpcReply, RpcService, ServerFrame};
 
 /// Serve one connection: read client frames from `inbound`, write server frames to `out`.
 /// Returns when `inbound` closes; all in-flight request tasks are aborted on exit.
+/// The caller is the owner: transports that reach this are already trusted
+/// (the in-process window, the authenticated device relay).
 pub async fn serve_connection(
     service: Arc<dyn RpcService>,
+    out: mpsc::Sender<String>,
+    inbound: mpsc::Receiver<String>,
+) {
+    serve_connection_as(service, Caller::Owner, out, inbound).await
+}
+
+/// [`serve_connection`] with every request handled as `caller`
+/// ([`crate::current_caller`] inside the service).
+pub async fn serve_connection_as(
+    service: Arc<dyn RpcService>,
+    caller: Caller,
     out: mpsc::Sender<String>,
     mut inbound: mpsc::Receiver<String>,
 ) {
@@ -46,12 +60,15 @@ pub async fn serve_connection(
                 tracing::warn!(id = frame.id, "rpc: frame has neither method nor cancel");
                 continue;
             };
-            let task = tokio::spawn(handle_request(
-                service.clone(),
-                out.clone(),
-                frame.id,
-                method,
-                frame.params,
+            let task = tokio::spawn(with_caller(
+                caller.clone(),
+                handle_request(
+                    service.clone(),
+                    out.clone(),
+                    frame.id,
+                    method,
+                    frame.params,
+                ),
             ));
             running.insert(frame.id, task.abort_handle());
         }
@@ -134,13 +151,21 @@ async fn handle_request(
     }
 }
 
-/// Accept WebSocket connections forever, serving each with `service`.
-pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcService>) {
+/// Accept IPC connections forever, serving each with `service`. Every
+/// WebSocket must pass the token handshake ([`crate::auth`]) before any RPC
+/// is served, and plain HTTP must carry the token as a bearer, except the
+/// legacy webhook paths (see [`serve_hooks_listener`]).
+pub async fn serve_ws_listener(
+    listener: TcpListener,
+    service: Arc<dyn RpcService>,
+    secret: IpcSecret,
+) {
+    let secret = Arc::new(secret);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 tracing::debug!(%peer, "rpc: connection accepted");
-                tokio::spawn(serve_ws_socket(stream, service.clone()));
+                tokio::spawn(serve_ws_socket(stream, service.clone(), secret.clone()));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "rpc: accept failed");
@@ -149,6 +174,51 @@ pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcServic
         }
     }
 }
+
+/// Accept webhook deliveries forever: plain HTTP under `/hooks/` only, into
+/// `RpcService::handle_http`. No WebSocket and no RPC is served here, so this
+/// is the one port that is safe to expose through a tunnel.
+pub async fn serve_hooks_listener(listener: TcpListener, service: Arc<dyn RpcService>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                tracing::debug!(%peer, "hooks: connection accepted");
+                tokio::spawn(serve_hooks_socket(stream, service.clone()));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "hooks: accept failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Paths the webhook listener serves (and the IPC port still serves without
+/// a token, for webhook URLs created before the split).
+fn is_hook_path(path: &str) -> bool {
+    path.starts_with("/hooks/")
+}
+
+async fn serve_hooks_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
+    let Some(head) = peek_head(&stream).await else {
+        return;
+    };
+    let Some(request) = parse_head(&head) else {
+        return;
+    };
+    let gate = |request: &crate::HttpRequest| {
+        (is_websocket_upgrade(request) || !is_hook_path(&request.path)).then(|| {
+            crate::HttpResponse::json(
+                404,
+                &serde_json::json!({ "error": "this address only serves Godspeed webhooks" }),
+            )
+        })
+    };
+    serve_http(stream, head.len(), request, service, gate).await;
+}
+
+/// How long a connection may take to finish the token handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Largest HTTP body the listener accepts (webhook payloads).
 pub const MAX_HTTP_BODY: usize = 1024 * 1024;
@@ -211,11 +281,14 @@ fn is_websocket_upgrade(request: &crate::HttpRequest) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
 }
 
+/// Answer one plain HTTP request. `gate` sees the request (head and body)
+/// first and may refuse it.
 async fn serve_http(
     mut stream: TcpStream,
     head_len: usize,
     mut request: crate::HttpRequest,
     service: Arc<dyn RpcService>,
+    gate: impl FnOnce(&crate::HttpRequest) -> Option<crate::HttpResponse>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let response = 'response: {
@@ -249,12 +322,16 @@ async fn serve_http(
             );
         }
         request.body = body;
+        if let Some(refusal) = gate(&request) {
+            break 'response refusal;
+        }
         service.handle_http(request).await
     };
     let reason = match response.status {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -274,14 +351,31 @@ async fn serve_http(
     let _ = stream.shutdown().await;
 }
 
-async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
-    // Plain HTTP (agent webhooks) shares the port: anything that doesn't ask
-    // for a WebSocket upgrade goes to `RpcService::handle_http`.
+async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, secret: Arc<IpcSecret>) {
+    // Plain HTTP shares the port: anything that doesn't ask for a WebSocket
+    // upgrade goes to `RpcService::handle_http`. Webhook URLs from before the
+    // separate hooks listener keep working here (their path carries its own
+    // secret); everything else needs the IPC token as a bearer.
     if let Some(head) = peek_head(&stream).await
         && let Some(request) = parse_head(&head)
         && !is_websocket_upgrade(&request)
     {
-        serve_http(stream, head.len(), request, service).await;
+        let gate = |request: &crate::HttpRequest| {
+            if is_hook_path(&request.path) {
+                tracing::warn!(
+                    "hooks: webhook delivered to the IPC port; copy the zoomie's new webhook URL \
+                     (this address stops serving webhooks in a later release)"
+                );
+                return None;
+            }
+            (!secret.matches_bearer(request.header("authorization"))).then(|| {
+                crate::HttpResponse::json(
+                    401,
+                    &serde_json::json!({ "error": "missing or wrong Godspeed IPC token" }),
+                )
+            })
+        };
+        serve_http(stream, head.len(), request, service, gate).await;
         return;
     }
     // Native viewports dial this socket with a bare `connect_async` and send
@@ -289,7 +383,7 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
     // handshake and cannot forge or suppress it from script, and WebSockets
     // are exempt from the Same-Origin Policy — so only rejecting any handshake
     // that carries `Origin` keeps a page the user happens to visit from
-    // reaching this local socket. Keep this check.
+    // reaching this local socket. Keep this check, in addition to the token.
     //
     // The large `Err` (ErrorResponse) is the shape tungstenite's Callback
     // trait requires; it can't be boxed away here.
@@ -309,7 +403,7 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
     // Keystrokes and their echoes are tiny frames: Nagle would hold each one
     // behind the peer's delayed ACK of the previous.
     let _ = stream.set_nodelay(true);
-    let ws = match tokio_tungstenite::accept_hdr_async_with_config(
+    let mut ws = match tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         reject_cross_origin,
         Some(crate::ws::config()),
@@ -319,6 +413,20 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
         Ok(ws) => ws,
         Err(err) => {
             tracing::warn!(error = %err, "rpc: websocket handshake failed");
+            return;
+        }
+    };
+    let caller = match tokio::time::timeout(HANDSHAKE_TIMEOUT, authenticate(&mut ws, &secret)).await
+    {
+        Ok(Ok(caller)) => caller,
+        Ok(Err(reason)) => {
+            tracing::warn!(%reason, "rpc: refused an IPC connection");
+            let _ = ws.close(None).await;
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("rpc: IPC connection did not authenticate in time");
+            let _ = ws.close(None).await;
             return;
         }
     };
@@ -332,6 +440,56 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>) {
         }
     });
 
-    serve_connection(service, out_tx, in_rx).await;
+    serve_connection_as(service, caller, out_tx, in_rx).await;
     pump.abort();
+}
+
+/// Run the server side of the token handshake on a fresh socket.
+async fn authenticate<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    secret: &IpcSecret,
+) -> Result<Caller, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let challenge = ServerChallenge::new();
+    ws.send(Message::Text(challenge.frame()))
+        .await
+        .map_err(|e| format!("sending the challenge failed: {e}"))?;
+    let text = loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => break text,
+            Some(Ok(Message::Close(_))) | None => return Err("closed before authenticating".into()),
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => return Err(format!("reading the response failed: {e}")),
+        }
+    };
+    match challenge.verify(secret, &text) {
+        Ok((caller, proof)) => {
+            ws.send(Message::Text(proof))
+                .await
+                .map_err(|e| format!("sending the proof failed: {e}"))?;
+            Ok(caller)
+        }
+        Err(error) => {
+            // A client from before authentication sends RPC frames right
+            // away: answer each with the reason, so its call fails loudly.
+            for line in text.lines() {
+                if let Ok(frame) = serde_json::from_str::<ClientFrame>(line.trim()) {
+                    let reply = ServerFrame {
+                        id: frame.id,
+                        err: Some(error.clone()),
+                        ..Default::default()
+                    };
+                    if let Ok(json) = serde_json::to_string(&reply) {
+                        let _ = ws.send(Message::Text(json)).await;
+                    }
+                }
+            }
+            let _ = ws.send(Message::Text(crate::auth::denied_frame(&error))).await;
+            Err(error)
+        }
+    }
 }

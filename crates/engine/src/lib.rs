@@ -98,7 +98,7 @@ pub use registry::{HarnessDescriptor, HarnessRegistry, default_registry};
 pub use repos::{CheckoutIdentity, Repos, worktree_branch_from_title};
 pub use rpc::EngineRpc;
 pub use run_journal::{JournalError, RunJournal};
-pub use sessions::{JournaledEvent, SessionsEngine, SteerOutcome};
+pub use sessions::{IpcEndpoint, JournaledEvent, SessionsEngine, SteerOutcome};
 pub use source_control::{
     BranchHeadContext, ChangeRequestError, ChangeRequestProvider, ChangeRequestResolution,
     ChangeRequestResolver, CheckoutChangeRequestLookup, CheckoutSourceContext, GitHubCli,
@@ -1272,10 +1272,10 @@ impl Engine {
             inner: runtime.core().rpc_service(),
             stop_tx,
         });
-        let server = serve_ipc(config.ipc_port, service).await?;
+        let server = serve_ipc(config.ipc_port, &config.data_dir, service).await?;
         // Only a port this process actually serves goes to agents: the
         // injected MCP server must dial back into THIS engine.
-        runtime.core().sessions.set_ipc_port(config.ipc_port);
+        server.install(&runtime.core().sessions);
 
         tokio::select! {
             result = shutdown_signal() => result?,
@@ -1330,7 +1330,8 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-/// Serve the typed RPC on the localhost IPC port.
+/// Serve the typed RPC on the localhost IPC port, plus agent webhooks on
+/// their own port (see [`serve_ipc_on`]).
 ///
 /// Both engines call this: the headless daemon, and the headed app's embedded
 /// engine. That second case is the point — an embedded engine that keeps the
@@ -1338,17 +1339,101 @@ async fn shutdown_signal() -> std::io::Result<()> {
 /// stop the desktop app, start a daemon, and start it again in the right order.
 /// Serving here means any viewport can just attach.
 ///
-/// Localhost only, exactly as before: this widens *which process* can serve the
-/// port, not who can reach it.
+/// Localhost only, and every connection must prove it holds the install's
+/// IPC token (`{data_dir}/ipc-token`, see [`zeron_rpc::auth`]).
 pub async fn serve_ipc(
     port: u16,
+    data_dir: &std::path::Path,
     service: std::sync::Arc<dyn zeron_rpc::RpcService>,
-) -> std::io::Result<tokio::task::JoinHandle<()>> {
+) -> std::io::Result<IpcServer> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    serve_ipc_on(listener, hooks_port_for(port), data_dir, service).await
+}
+
+/// [`serve_ipc`] on a listener the caller already bound, with webhooks on
+/// `hooks_port` (0 = any free port). The webhook listener is best effort:
+/// without it, webhook URLs point at the IPC port, which still accepts
+/// `/hooks/*` deliveries.
+pub async fn serve_ipc_on(
+    listener: tokio::net::TcpListener,
+    hooks_port: u16,
+    data_dir: &std::path::Path,
+    service: std::sync::Arc<dyn zeron_rpc::RpcService>,
+) -> std::io::Result<IpcServer> {
+    let port = listener.local_addr()?.port();
+    let endpoint = sessions::IpcEndpoint::open(port, data_dir)?;
     tracing::info!(port, "IPC server listening");
-    Ok(tokio::spawn(zeron_rpc::serve_ws_listener(
-        listener, service,
-    )))
+    let hooks = match tokio::net::TcpListener::bind(("127.0.0.1", hooks_port)).await {
+        Ok(hooks) => {
+            let hooks_port = hooks.local_addr()?.port();
+            tracing::info!(port = hooks_port, "webhook listener listening");
+            Some((hooks_port, hooks))
+        }
+        Err(error) => {
+            tracing::warn!(port = hooks_port, %error,
+                "webhook port unavailable; webhooks stay on the IPC port");
+            None
+        }
+    };
+    let hooks_port = hooks.as_ref().map(|(port, _)| *port);
+    let secret = endpoint.secret.clone();
+    let task = tokio::spawn(async move {
+        let hooks = async {
+            match hooks {
+                Some((_, listener)) => {
+                    zeron_rpc::serve_hooks_listener(listener, service.clone()).await
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::join!(
+            zeron_rpc::serve_ws_listener(listener, service.clone(), secret),
+            hooks
+        );
+    });
+    Ok(IpcServer {
+        task,
+        endpoint,
+        hooks_port,
+    })
+}
+
+/// The webhook port for an engine serving IPC on `ipc_port`:
+/// `GODSPEED_HOOKS_PORT`, else the port after it (27655 by default), or any
+/// free port for an ephemeral IPC port.
+pub fn hooks_port_for(ipc_port: u16) -> u16 {
+    std::env::var("GODSPEED_HOOKS_PORT")
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(if ipc_port == 0 {
+            0
+        } else {
+            ipc_port.wrapping_add(1)
+        })
+}
+
+/// The running IPC + webhook listeners (one task; abort stops both).
+pub struct IpcServer {
+    pub task: tokio::task::JoinHandle<()>,
+    pub endpoint: sessions::IpcEndpoint,
+    /// Where webhooks are served, when that port could be bound.
+    pub hooks_port: Option<u16>,
+}
+
+impl IpcServer {
+    /// Point agents at these listeners: the MCP server injected into runs
+    /// dials this port with a per-chat capability, and webhook URLs use the
+    /// hooks port. Only ports this process actually serves go to agents.
+    pub fn install(&self, sessions: &SessionsEngine) {
+        sessions.set_ipc(self.endpoint.clone());
+        if let Some(port) = self.hooks_port {
+            sessions.set_hooks_port(port);
+        }
+    }
+
+    pub fn abort(&self) {
+        self.task.abort();
+    }
 }
 
 /// Block until the WorkOS session is signed in AND org-scoped. On a TTY, print the

@@ -259,13 +259,15 @@ async fn wait_for_deferred_engine(
 struct RemoteEngine {
     client: Arc<RpcClient>,
     url: String,
+    /// The install's IPC token, for the extra connections media opens.
+    credential: zeron_rpc::IpcCredential,
     lifecycle_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[async_trait]
 impl EngineBackend for RemoteEngine {
     async fn media_client(&self) -> Result<RpcClient, RpcError> {
-        connect_ws(&self.url).await
+        connect_ws(&self.url, &self.credential).await
     }
     fn client(&self) -> &RpcClient {
         &self.client
@@ -319,7 +321,9 @@ impl EngineHandle {
         let _gate = BOOTSTRAP_GATE.lock().await;
         let probe_daemon = ipc_listener.is_none();
 
-        if probe_daemon && let Some(handle) = Self::attach_to_daemon(config.ipc_port).await {
+        if probe_daemon
+            && let Some(handle) = Self::attach_to_daemon(config.ipc_port, &config.data_dir).await
+        {
             return Ok(handle);
         }
 
@@ -350,7 +354,11 @@ impl EngineHandle {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     if probe_daemon
-                        && let Some(handle) = Self::attach_to_daemon(engine_config.ipc_port).await
+                        && let Some(handle) = Self::attach_to_daemon(
+                            engine_config.ipc_port,
+                            &engine_config.data_dir,
+                        )
+                        .await
                     {
                         return Ok(handle);
                     }
@@ -383,14 +391,22 @@ impl EngineHandle {
         // Best-effort — losing the bind race with another engine costs other
         // viewports, not this one.
         let served = match ipc_listener {
-            Some(listener) => Ok(tokio::spawn(zeron_rpc::serve_ws_listener(
-                listener,
-                service.clone(),
-            ))),
-            None => zeron_engine::serve_ipc(engine_config.ipc_port, service.clone()).await,
+            Some(listener) => {
+                // Tests hand in their own listener; any free webhook port.
+                zeron_engine::serve_ipc_on(listener, 0, &engine_config.data_dir, service.clone())
+                    .await
+            }
+            None => {
+                zeron_engine::serve_ipc(
+                    engine_config.ipc_port,
+                    &engine_config.data_dir,
+                    service.clone(),
+                )
+                .await
+            }
         };
-        let ipc_task = match served {
-            Ok(task) => Some(task),
+        let ipc_server = match served {
+            Ok(server) => Some(server),
             Err(err) => {
                 tracing::warn!(
                     port = engine_config.ipc_port,
@@ -405,7 +421,10 @@ impl EngineHandle {
         let service_for_boot = assembled_service.clone();
         // Agents only learn a port THIS window serves: a lost bind race must
         // not point their injected MCP server at some other engine.
-        let served_ipc_port = ipc_task.as_ref().map(|_| engine_config.ipc_port);
+        let served_ipc = ipc_server
+            .as_ref()
+            .map(|server| (server.endpoint.clone(), server.hooks_port));
+        let ipc_task = ipc_server.map(|server| server.task);
         // The instance lock rides into the boot task and is consumed by
         // assembly — held through sign-in onboarding too, because this process
         // owns the data dir from the moment it decided to embed.
@@ -441,8 +460,12 @@ impl EngineHandle {
             match Engine::assemble_runtime_with_lock(&engine_config, auth, profile, lock).await {
                 Ok(engine_runtime) => {
                     let service: Arc<dyn RpcService> = engine_runtime.core().rpc_service();
-                    if let Some(port) = served_ipc_port {
-                        engine_runtime.core().sessions.set_ipc_port(port);
+                    if let Some((endpoint, hooks_port)) = served_ipc {
+                        let sessions = &engine_runtime.core().sessions;
+                        sessions.set_ipc(endpoint);
+                        if let Some(port) = hooks_port {
+                            sessions.set_hooks_port(port);
+                        }
                     }
                     // The anonymous daily usage ping (docs/PRIVACY.md); never
                     // from unit tests.
@@ -495,7 +518,10 @@ impl EngineHandle {
     /// Probe the IPC port and, if a live engine answers, attach as a remote
     /// viewport. `None` means embed: nothing listening, a non-engine listener,
     /// or a listener without an identity.
-    async fn attach_to_daemon(ipc_port: u16) -> Option<EngineHandle> {
+    async fn attach_to_daemon(
+        ipc_port: u16,
+        data_dir: &std::path::Path,
+    ) -> Option<EngineHandle> {
         let url = format!("ws://127.0.0.1:{ipc_port}");
         let probe = tokio::time::timeout(
             std::time::Duration::from_millis(750),
@@ -505,8 +531,18 @@ impl EngineHandle {
         if !matches!(probe, Ok(Ok(_))) {
             return None;
         }
+        // The daemon created the token in the same data dir. None means no
+        // engine of this install ever served here: whatever holds the port
+        // is a stranger, so embed.
+        let credential = match zeron_rpc::IpcSecret::load(data_dir) {
+            Ok(secret) => zeron_rpc::IpcCredential::Owner(secret),
+            Err(error) => {
+                tracing::warn!(%url, %error, "a listener holds the IPC port but this install has no IPC token; embedding instead");
+                return None;
+            }
+        };
         tracing::info!(%url, "engine daemon detected; connecting");
-        match connect_ws(&url).await {
+        match connect_ws(&url, &credential).await {
             Ok(client) => match query_engine_info(&client).await {
                 Ok(engine_info) => {
                     let client = Arc::new(client);
@@ -534,6 +570,7 @@ impl EngineHandle {
                         inner: Arc::new(RemoteEngine {
                             client,
                             url,
+                            credential,
                             lifecycle_task: tokio::sync::Mutex::new(Some(lifecycle_task)),
                         }),
                         engine_info,
@@ -565,6 +602,7 @@ impl EngineHandle {
             inner: Arc::new(RemoteEngine {
                 client: Arc::new(client),
                 url: "memory://test".into(),
+                credential: zeron_rpc::IpcCredential::Owner(zeron_rpc::IpcSecret::generate()),
                 lifecycle_task: tokio::sync::Mutex::new(None),
             }),
             engine_info: EngineInfo {
@@ -3974,11 +4012,12 @@ mod tests {
     async fn remote_viewport_treats_legacy_daemon_as_ready() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
         let server = tokio::spawn(zeron_rpc::serve_ws_listener(
             listener,
             Arc::new(LegacyIdentityRpc),
+            zeron_rpc::IpcSecret::load_or_create(dir.path()).unwrap(),
         ));
-        let dir = tempfile::tempdir().unwrap();
         let handle = EngineHandle::bootstrap(EngineBootConfig {
             data_dir: dir.path().to_path_buf(),
             ipc_port: port,
@@ -4103,6 +4142,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (state_tx, state_rx) = tokio::sync::watch::channel(DeferredEngineState::Waiting);
+        let dir = tempfile::tempdir().unwrap();
         let server = tokio::spawn(zeron_rpc::serve_ws_listener(
             listener,
             Arc::new(DeferredIdentityRpc {
@@ -4114,9 +4154,9 @@ mod tests {
                 },
                 state: state_rx,
             }),
+            zeron_rpc::IpcSecret::load_or_create(dir.path()).unwrap(),
         ));
 
-        let dir = tempfile::tempdir().unwrap();
         let handle = EngineHandle::bootstrap(EngineBootConfig {
             data_dir: dir.path().to_path_buf(),
             ipc_port: port,
@@ -4169,9 +4209,22 @@ mod tests {
         assert_eq!(handle.mode(), EngineMode::InProcess);
 
         // Attach the way an external viewport would, and speak the same protocol.
-        let attached = connect_ws(&format!("ws://127.0.0.1:{port}"))
+        let token = zeron_rpc::IpcSecret::load(dir.path()).expect("the engine wrote its token");
+        let attached = connect_ws(
+            &format!("ws://127.0.0.1:{port}"),
+            &zeron_rpc::IpcCredential::Owner(token),
+        )
+        .await
+        .expect("a second viewport must be able to attach");
+        // Without the token, nothing is served.
+        assert!(
+            connect_ws(
+                &format!("ws://127.0.0.1:{port}"),
+                &zeron_rpc::IpcCredential::Owner(zeron_rpc::IpcSecret::generate()),
+            )
             .await
-            .expect("a second viewport must be able to attach");
+            .is_err()
+        );
         let harnesses = attached
             .call(methods::LIST_HARNESSES, serde_json::json!({}))
             .await
@@ -4390,9 +4443,15 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(zeron_rpc::serve_ws_listener(listener, core.rpc_service()));
-
+        // A daemon and the window share the install's data dir, so the
+        // window finds the daemon's token there.
         let ui_dir = tempfile::tempdir().unwrap();
+        tokio::spawn(zeron_rpc::serve_ws_listener(
+            listener,
+            core.rpc_service(),
+            zeron_rpc::IpcSecret::load_or_create(ui_dir.path()).unwrap(),
+        ));
+
         let handle = EngineHandle::bootstrap(EngineBootConfig {
             data_dir: ui_dir.path().to_path_buf(),
             ipc_port: port,
@@ -4427,6 +4486,45 @@ mod tests {
                 .await,
             Err(RpcError::UnknownMethod(method)) if method == methods::STOP_ENGINE
         ));
+    }
+
+    /// Another user's program (or another install's engine) holding the IPC
+    /// port can't prove it has this install's token: the window embeds its
+    /// own engine instead of handing its traffic to the stranger.
+    #[tokio::test]
+    async fn bootstrap_does_not_attach_to_a_stranger_on_the_port() {
+        let stranger_dir = tempfile::tempdir().unwrap();
+        let core = EngineCore::assemble(
+            stranger_dir.path(),
+            Arc::new(default_registry()),
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(zeron_rpc::serve_ws_listener(
+            listener,
+            core.rpc_service(),
+            zeron_rpc::IpcSecret::load_or_create(stranger_dir.path()).unwrap(),
+        ));
+        let ui_dir = tempfile::tempdir().unwrap();
+        // This install has its own token: the stranger's handshake fails.
+        zeron_rpc::IpcSecret::load_or_create(ui_dir.path()).unwrap();
+        let handle = EngineHandle::bootstrap(EngineBootConfig {
+            data_dir: ui_dir.path().to_path_buf(),
+            ipc_port: port,
+            edge_url: "http://127.0.0.1:1".into(),
+            edge_token: None,
+            org_id: None,
+            workos_client_id: None,
+            default_harness: HarnessId::Mock,
+        })
+        .await
+        .unwrap();
+        assert_eq!(handle.mode(), EngineMode::InProcess);
+        handle.shutdown().await;
+        server.abort();
     }
 
     fn chat(id: &str, created_min: i64, last_msg_min: Option<i64>) -> Chat {

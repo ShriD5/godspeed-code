@@ -72,6 +72,10 @@ jobs:
             libvulkan-dev pkg-config cmake libwebkit2gtk-4.1-dev libjson-glib-dev
       - name: UI and headless layout regressions
         run: cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast -p zeron-ui --lib --test voice_orb_geometry
+      # The real binary: a fresh `godspeed headless` refuses clients without
+      # the IPC token while the desktop client and `godspeed mcp` still work.
+      - name: Headless engine IPC end to end
+        run: cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast -p godspeed --test ipc_auth_e2e
 
   linux-browser:
     runs-on: ubuntu-24.04
