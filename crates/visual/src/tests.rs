@@ -514,3 +514,26 @@ fn missing_and_broken_assets_fail_the_check_with_their_names() {
         error.message
     );
 }
+
+#[test]
+fn bytecode_is_refused() {
+    // Real compiled Luau must be refused before the VM sees it: Luau runs
+    // bytecode unverified. (This chunk compiles to valid UTF-8, so it can
+    // arrive as a script string; run as bytecode it would return a node.)
+    let compiled = mlua::chunk::Compiler::new()
+        .compile("return {}")
+        .expect("compiles");
+    let compiled = String::from_utf8(compiled).expect("this chunk's bytecode is UTF-8");
+    let err = Visual::load(&compiled, 1)
+        .err()
+        .expect("bytecode must not load");
+    assert!(err.message.contains("binary chunk"), "{}", err.message);
+    // Anything else that starts with a low byte is only ever parsed as text,
+    // and none of it gets as far as a view.
+    for lead in 0u8..0x09 {
+        let chunk = format!("{}return ui.text 'x'", lead as char);
+        assert!(Visual::load(&chunk, 1).is_err(), "{lead:#04x}");
+    }
+    // Plain text still loads.
+    assert!(Visual::load("return ui.text 'x'", 1).is_ok());
+}
