@@ -28,7 +28,7 @@ tests=()
 for f in crates/harness/tests/*.rs crates/preview/tests/*.rs crates/doc/tests/*.rs; do
   tests+=(--test "$(basename "$f" .rs)")
 done
-for t in session_publication restart_resume side_chats codex_subagents claude_subagents local_profiles message_queue pi_resume always_on_agents local_first; do
+for t in session_publication restart_resume side_chats codex_subagents claude_subagents local_profiles message_queue pi_resume always_on_agents local_first agent_limits; do
   tests+=(--test "$t")
 done
 

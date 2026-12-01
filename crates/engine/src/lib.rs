@@ -1360,6 +1360,9 @@ pub async fn serve_ipc_on(
     };
     let hooks_port = hooks.as_ref().map(|(port, _)| *port);
     let secret = endpoint.secret.clone();
+    // Agents' MCP servers connect here too: only the methods their tools
+    // use reach the service (see `rpc::agent_limits`).
+    let service = rpc::agent_limits::AgentMethodGate::wrap(service);
     let task = tokio::spawn(async move {
         let hooks = async {
             match hooks {

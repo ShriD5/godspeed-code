@@ -155,6 +155,25 @@ fn a_fresh_headless_engine_serves_only_token_holders() {
         let client = zeron_rpc::connect_ws(&url, &token).await.unwrap();
         let info = client.call(methods::ENGINE_INFO, json!({})).await.unwrap();
         assert!(info["deviceId"].is_string(), "{info}");
+
+        // An agent run's capability reaches only the MCP tools' methods.
+        let agent = IpcCredential::Chat(
+            IpcSecret::load(dir.path())
+                .unwrap()
+                .chat_capability("e2e-chat"),
+        );
+        let agent = zeron_rpc::connect_ws(&url, &agent).await.unwrap();
+        let error = agent
+            .call(
+                methods::OPEN_TERMINAL,
+                json!({ "cwd": "/", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("isn't available to agents"),
+            "{error}"
+        );
     });
 
     // `godspeed mcp` started by hand reads the token from the data dir.
