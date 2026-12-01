@@ -87,6 +87,10 @@ struct Editor {
     access_mode_select: widgets::SelectState,
 }
 
+
+/// 0.5.13 moved webhooks off the IPC port; old URLs keep working for now.
+const WEBHOOK_MOVED_NOTE: &str = "Webhooks now have their own address that serves nothing else, so it is safe to tunnel. Copy URL gives the new one. Old URLs on the app's local port keep working until a later release; update your webhook senders and tunnels.";
+
 pub struct AgentsPage {
     state: Entity<AppState>,
     scroll: widgets::PageScroll,
@@ -830,7 +834,21 @@ impl AgentsPage {
                     ),
             );
         }
-        widgets::section(theme, "Zoomies", card).into_any_element()
+        let has_webhook = agents.iter().any(|agent| {
+            agent
+                .draft
+                .triggers
+                .iter()
+                .any(|t| matches!(t, AgentTrigger::Webhook))
+        });
+        widgets::section(
+            theme,
+            "Zoomies",
+            div().flex().flex_col().child(card).when(has_webhook, |block| {
+                block.child(widgets::warning_strip(theme, WEBHOOK_MOVED_NOTE))
+            }),
+        )
+        .into_any_element()
     }
 
     fn render_inbox(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
