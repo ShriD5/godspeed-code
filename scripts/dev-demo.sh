@@ -36,7 +36,7 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
-probe() { cargo run -q -p zeron-rpc --example rpc_probe -- "ws://127.0.0.1:$IPC" "$@"; }
+probe() { GODSPEED_DATA_DIR="$DAEMON_DIR" cargo run -q -p zeron-rpc --example rpc_probe -- "ws://127.0.0.1:$IPC" "$@"; }
 
 if [[ ! -f "$DAEMON_DIR/.demo-seeded" ]]; then
   echo "▸ seeding demo chats"
@@ -93,4 +93,7 @@ probe QueueCommand "{\"chatId\":\"$(cat "$FANOUT_ID_FILE")\",\"command\":{\"kind
 
 echo "▸ opening godspeed (composer is live — type into it; --slow shows streaming)"
 echo "  'Fan Out Forty Scouts' settles a subagent every 2.5s; send '/fanout 40' to replay"
+# The window attaches to the daemon only with the daemon's IPC token.
+mkdir -p "$UI_DIR" && chmod 700 "$UI_DIR"
+install -m 600 "$DAEMON_DIR/ipc-token" "$UI_DIR/ipc-token"
 GODSPEED_DATA_DIR="$UI_DIR" GODSPEED_IPC_PORT=$IPC RUST_LOG=warn ./target/debug/godspeed

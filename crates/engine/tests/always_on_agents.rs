@@ -928,9 +928,15 @@ async fn post(port: u16, path: &str, headers: &[(&str, &str)], body: &str) -> (u
 async fn webhook_fires_with_templated_payload_and_dedupes_deliveries() {
     let w = world();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(zeron_rpc::serve_ws_listener(listener, w.core.rpc_service()));
-    w.core.sessions.set_ipc_port(port);
+    let ipc_port = listener.local_addr().unwrap().port();
+    let ipc_dir = tempfile::tempdir().unwrap();
+    let server = zeron_engine::serve_ipc_on(listener, 0, ipc_dir.path(), w.core.rpc_service())
+        .await
+        .unwrap();
+    server.install(&w.core.sessions);
+    // Webhooks have their own listener; it is what the URL names.
+    let port = server.hooks_port.expect("webhook listener bound");
+    assert_ne!(port, ipc_port);
 
     let agent = create(
         &w.client,
@@ -962,11 +968,32 @@ async fn webhook_fires_with_templated_payload_and_dedupes_deliveries() {
         "{prompt}"
     );
 
+    // The webhook listener serves no RPC: a WebSocket dial is refused even
+    // with the right token.
+    let token = zeron_rpc::IpcSecret::load(ipc_dir.path()).unwrap();
+    assert!(
+        zeron_rpc::connect_ws(
+            &format!("ws://127.0.0.1:{port}"),
+            &zeron_rpc::IpcCredential::Owner(token.clone()),
+        )
+        .await
+        .is_err()
+    );
+    // But nothing else on the IPC port answers without the token.
+    assert_eq!(post(ipc_port, "/other", &[], "{}").await.0, 401);
+
     // A redelivery of the same delivery id is the same run.
     let (status, reply) = post(port, &agent.webhook_path, &headers, body).await;
     assert_eq!(status, 202);
     assert_eq!(reply["runId"], run_id.as_str());
     assert_eq!(runs_of(&w.core.agents, &agent.id).len(), 1);
+
+    // URLs from before the split still reach the agent on the IPC port.
+    let legacy_headers = [("X-GitHub-Event", "issues"), ("X-GitHub-Delivery", "d-legacy")];
+    let (status, reply) = post(ipc_port, &agent.webhook_path, &legacy_headers, body).await;
+    assert_eq!(status, 202, "{reply}");
+    let legacy_run = reply["runId"].as_str().unwrap().to_string();
+    wait_for_run(&w, &legacy_run, AgentRunStatus::Succeeded).await;
 
     // Wrong token and wrong method are refused; rotation kills the old URL.
     let wrong = format!("/hooks/agents/{}/nope", agent.id);
@@ -994,7 +1021,7 @@ async fn webhook_fires_with_templated_payload_and_dedupes_deliveries() {
         .unwrap();
     let first = watch.recv().await.unwrap();
     assert_eq!(first["agents"][0]["id"], agent.id.as_str());
-    assert_eq!(first["unreadRuns"], 1);
+    assert_eq!(first["unreadRuns"], 2);
     w.core.shutdown().await;
 }
 

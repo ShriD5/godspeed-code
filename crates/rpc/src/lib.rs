@@ -18,18 +18,22 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+pub mod auth;
 mod client;
 pub mod device_room;
 mod server;
 mod ws;
 
+pub use auth::{Caller, ChatCapability, IpcCredential, IpcSecret, current_caller, with_caller};
 pub use client::{RpcClient, RpcSubscription, connect_ws};
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
     NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken, TokenError, TokenSource,
     decode_device_frame, device_room_ws_url, encode_device_frame,
 };
-pub use server::{MAX_HTTP_BODY, serve_connection, serve_ws_listener};
+pub use server::{
+    MAX_HTTP_BODY, serve_connection, serve_connection_as, serve_hooks_listener, serve_ws_listener,
+};
 
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
@@ -574,8 +578,8 @@ impl RpcReply {
 pub trait RpcService: Send + Sync + 'static {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError>;
 
-    /// A plain HTTP request that reached the IPC listener without asking for
-    /// a WebSocket upgrade (agent webhooks). Wrappers must forward this like
+    /// A plain HTTP request that reached the hooks listener, or the IPC
+    /// listener without asking for a WebSocket upgrade (agent webhooks). Wrappers must forward this like
     /// `handle`; the default answers 404 so nothing is exposed by accident.
     async fn handle_http(&self, _request: HttpRequest) -> HttpResponse {
         HttpResponse::json(404, &serde_json::json!({ "error": "not found" }))
@@ -704,6 +708,9 @@ mod tests {
                     ))
                 }
                 "Never" => Ok(RpcReply::Stream(futures::stream::pending().boxed())),
+                "Whoami" => Ok(RpcReply::Value(serde_json::json!(
+                    current_caller().chat_id().unwrap_or("owner")
+                ))),
                 "Boom" => Err(RpcError::Failed("boom".into())),
                 "Capability" => Err(RpcError::Capability(
                     capability_errors::PULL_REQUESTS_AUTHENTICATION.into(),
@@ -877,13 +884,28 @@ mod tests {
         assert_eq!(frame.ok, None);
     }
 
-    #[tokio::test]
-    async fn websocket_round_trip() {
+    /// Serve `service` on a fresh IPC listener; returns its port and secret.
+    async fn serve_ipc(service: Arc<dyn RpcService>) -> (u16, IpcSecret) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
+        let secret = IpcSecret::generate();
+        tokio::spawn(serve_ws_listener(listener, service, secret.clone()));
+        (port, secret)
+    }
 
-        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+    async fn dial(port: u16, secret: &IpcSecret) -> Result<RpcClient, RpcError> {
+        connect_ws(
+            &format!("ws://127.0.0.1:{port}"),
+            &IpcCredential::Owner(secret.clone()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn websocket_round_trip() {
+        let (port, secret) = serve_ipc(Arc::new(TestService)).await;
+
+        let client = dial(port, &secret).await.unwrap();
         let echoed = client
             .call("Echo", serde_json::json!("hello"))
             .await
@@ -903,13 +925,11 @@ mod tests {
     /// transcript watch) must arrive, not drop the connection.
     #[tokio::test]
     async fn websocket_carries_messages_past_the_default_frame_cap() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
+        let (port, secret) = serve_ipc(Arc::new(TestService)).await;
         // Multi-byte chars so fragment boundaries land mid-codepoint.
         let big = "é".repeat(9_500_000);
 
-        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let client = dial(port, &secret).await.unwrap();
         let echoed = client.call("Echo", serde_json::json!(big)).await.unwrap();
         assert_eq!(echoed.as_str().map(str::len), Some(big.len()));
 
@@ -920,6 +940,21 @@ mod tests {
         let (mut legacy, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
             .await
             .unwrap();
+        async fn next_text<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> String
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            loop {
+                if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                    break text;
+                }
+            }
+        }
+        let challenge = next_text(&mut legacy).await;
+        let (response, verify) =
+            auth::respond(&IpcCredential::Owner(secret.clone()), &challenge).unwrap();
+        legacy.send(Message::Text(response)).await.unwrap();
+        verify(&next_text(&mut legacy).await).unwrap();
         let request = serde_json::to_string(&ClientFrame {
             id: 1,
             method: Some("Echo".into()),
@@ -947,9 +982,7 @@ mod tests {
     async fn handshake_with_origin_header_is_rejected() {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
+        let (port, secret) = serve_ipc(Arc::new(TestService)).await;
 
         // A browser page opening ws://127.0.0.1:{port} always sends Origin;
         // the server must refuse the handshake before serving any RPC.
@@ -966,9 +999,116 @@ mod tests {
 
         // A native viewport (no Origin) still connects and can call RPC — the
         // reject must not be a blanket denial.
-        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+        let client = dial(port, &secret).await.unwrap();
         let echoed = client.call("Echo", serde_json::json!("ok")).await.unwrap();
         assert_eq!(echoed, serde_json::json!("ok"));
+    }
+
+    /// A client that skips the token handshake (any program on the machine,
+    /// or a Godspeed from before it) is served no RPC and is told why.
+    #[tokio::test]
+    async fn rpc_without_a_token_is_refused() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (port, _secret) = serve_ipc(Arc::new(TestService)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let frame = serde_json::to_string(&ClientFrame {
+            id: 7,
+            method: Some("Echo".into()),
+            params: serde_json::json!("hi"),
+            cancel: false,
+        })
+        .unwrap();
+        ws.send(Message::Text(frame)).await.unwrap();
+        let mut replies = Vec::new();
+        while let Some(Ok(message)) = ws.next().await {
+            if let Message::Text(text) = message {
+                replies.push(text);
+            }
+        }
+        // The challenge, the refusal of call 7, the denial — and nothing served.
+        let refusal = replies
+            .iter()
+            .find_map(|text| serde_json::from_str::<ServerFrame>(text).ok())
+            .expect("the call is answered with an error");
+        assert_eq!(refusal.id, 7);
+        assert_eq!(refusal.ok, None);
+        assert_eq!(refusal.err.as_deref(), Some(auth::UPGRADE_REQUIRED));
+
+        // Through the real client an old-style call fails with that message.
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let (raw, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        tokio::spawn(crate::ws::pump(raw, out_rx, in_tx));
+        let legacy = RpcClient::new(out_tx, in_rx);
+        let error = legacy.call("Echo", serde_json::json!(1)).await.unwrap_err();
+        assert!(error.to_string().contains("update Godspeed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused() {
+        let (port, _secret) = serve_ipc(Arc::new(TestService)).await;
+        let error = dial(port, &IpcSecret::generate()).await.err().unwrap();
+        assert!(error.to_string().contains("wrong token"), "{error}");
+        // A capability minted from another install's secret fails too.
+        let error = connect_ws(
+            &format!("ws://127.0.0.1:{port}"),
+            &IpcCredential::Chat(IpcSecret::generate().chat_capability("c1")),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("wrong token"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_chat_capability_identifies_its_chat() {
+        let (port, secret) = serve_ipc(Arc::new(TestService)).await;
+        let owner = dial(port, &secret).await.unwrap();
+        assert_eq!(
+            owner.call("Whoami", serde_json::json!({})).await.unwrap(),
+            "owner"
+        );
+        let agent = connect_ws(
+            &format!("ws://127.0.0.1:{port}"),
+            &IpcCredential::Chat(secret.chat_capability("chat-9")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent.call("Whoami", serde_json::json!({})).await.unwrap(),
+            "chat-9"
+        );
+    }
+
+    /// Another user holding the port can't pass as the engine: it has no key
+    /// to answer the client's challenge with, so the client hangs up.
+    #[tokio::test]
+    async fn a_port_squatter_is_not_trusted() {
+        let (port, _squatter) = serve_ipc(Arc::new(TestService)).await;
+        let mine = IpcSecret::generate();
+        assert!(dial(port, &mine).await.is_err());
+
+        // A listener that speaks WebSocket but not the handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use futures::SinkExt;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    r#"{"id":1,"ok":true}"#.into(),
+                ))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let error = dial(port, &mine).await.err().unwrap();
+        assert!(error.to_string().contains("could not prove"), "{error}");
     }
 
     struct HttpEcho;
@@ -1003,11 +1143,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_http_shares_the_port_with_websockets() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(HttpEcho)));
+    async fn plain_http_on_the_ipc_port_needs_the_token_except_legacy_hooks() {
+        let (port, secret) = serve_ipc(Arc::new(HttpEcho)).await;
 
+        // Webhook URLs from before the hooks listener keep working: the
+        // path carries its own secret.
         let body = r#"{"a":1}"#;
         let response = raw_http(
             port,
@@ -1035,15 +1175,78 @@ mod tests {
         .await;
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
 
-        // The default service answers 404, and WebSocket RPC is unaffected.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let plain = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(listener, Arc::new(TestService)));
-        let response = raw_http(plain, "GET / HTTP/1.1\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
-        let client = connect_ws(&format!("ws://127.0.0.1:{port}")).await.unwrap();
+        // Anything else needs the bearer token.
+        let response = raw_http(port, "GET /other HTTP/1.1\r\n\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        let wrong = IpcSecret::generate().bearer();
+        let response = raw_http(
+            port,
+            &format!("GET /other HTTP/1.1\r\nAuthorization: {wrong}\r\n\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        let response = raw_http(
+            port,
+            &format!(
+                "GET /other HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+                secret.bearer()
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+
+        // WebSocket RPC is unaffected.
+        let client = dial(port, &secret).await.unwrap();
         let echoed = client.call("Echo", serde_json::json!("ok")).await.unwrap();
         assert_eq!(echoed, serde_json::json!("ok"));
+    }
+
+    #[tokio::test]
+    async fn the_hooks_listener_serves_webhooks_and_nothing_else() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_hooks_listener(listener, Arc::new(HttpEcho)));
+
+        let body = r#"{"a":1}"#;
+        let response = raw_http(
+            port,
+            &format!(
+                "POST /hooks/x HTTP/1.1\r\nX-Event: push\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let json: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(json["body"], body);
+
+        // Browser pages are still refused.
+        let response = raw_http(
+            port,
+            "POST /hooks/x HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        // Other paths, even with any token, are not served.
+        let response = raw_http(port, "GET /other HTTP/1.1\r\n\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        // And no RPC: a WebSocket upgrade is refused, with or without a token.
+        let response = raw_http(
+            port,
+            "GET /hooks/x HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        assert!(
+            dial(port, &IpcSecret::generate()).await.is_err(),
+            "no RPC on the hooks listener"
+        );
+        assert!(
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/hooks/x"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

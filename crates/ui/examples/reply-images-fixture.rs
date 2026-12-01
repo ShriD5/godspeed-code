@@ -215,7 +215,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let data = temp.path().join("ui");
-    std::fs::create_dir(&data)?;
+    std::fs::create_dir_all(&data)?;
     let ipc_port = port();
     let _ipc = runtime.block_on(zeron_engine::serve_ipc(ipc_port, &data, core.rpc_service()))?;
     let boot = EngineBootConfig {
