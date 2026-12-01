@@ -739,7 +739,13 @@ mod tests {
         );
 
         // The walk is over: its free workers left; nothing wakes while the
-        // stuck one waits.
+        // stuck one waits. Under load a free worker may not have run since
+        // the quit yet, and it counts that last wake on its way out, so let
+        // them leave before counting.
+        let leave_by = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&walk) > 2 && Instant::now() < leave_by {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let wakes = walk.wakes.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(300));
         assert!(
