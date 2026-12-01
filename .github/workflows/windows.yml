@@ -166,6 +166,12 @@ jobs:
             target/release/examples/windows-render-fixture.exe
           if-no-files-found: error
           retention-days: 1
+      - name: Keep packages out of the Rust cache
+        # rust-cache saves target/ after the job; the staged packages and
+        # installers are rebuilt every run and only bloat (and break) it.
+        if: ${{ always() }}
+        continue-on-error: true
+        run: if (Test-Path -LiteralPath target/package) { cmd /c rd /s /q "$PWD\target\package" }
 
   native-gui:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_gui }}
