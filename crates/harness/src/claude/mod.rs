@@ -2528,8 +2528,8 @@ mod tests {
         assert!(harness.same_runtime(&unset, &with_options("claude-opus-5-5", json!({}))));
         // The command carries it.
         let env_of = |r: &RunRequest| {
-            let cmd = harness.build_command(&PathBuf::from("claude"), r, false);
-            cmd.as_std()
+            let mut cmd = harness.build_command(&PathBuf::from("claude"), r, false);
+            cmd.as_std_mut()
                 .get_envs()
                 .find(|(k, _)| *k == "CLAUDE_CODE_DISABLE_1M_CONTEXT")
                 .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
