@@ -4732,6 +4732,13 @@ impl RpcService for EngineRpc {
                         zeron_proto::VISUAL_MAX_BYTES
                     )));
                 }
+                // Source text only: no control bytes (which is also what
+                // would mark a chunk as precompiled bytecode).
+                if let Some((at, byte)) = zeron_proto::visual_script_control_byte(&p.script) {
+                    return Err(RpcError::BadParams(format!(
+                        "script must be Luau source text; it has control byte 0x{byte:02x} at byte {at}"
+                    )));
+                }
                 // Before decoding and storing anything (checked again below).
                 if !self.sessions.has_run(&p.chat_id) {
                     return Err(no_turn_for_visual());
