@@ -546,6 +546,7 @@ where
             Err(error)
         }
     }
+}
 
 #[cfg(test)]
 mod tests {
