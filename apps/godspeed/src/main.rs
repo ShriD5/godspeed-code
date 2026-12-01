@@ -190,6 +190,11 @@ fn main() -> anyhow::Result<()> {
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_filter.into());
+    // The data dir holds chat history, webhook tokens and logs: create it
+    // private before anything (the log file first of all) writes into it.
+    if long_running || matches!(&cli.command, Some(Command::Login { .. } | Command::Logout)) {
+        let _ = paths::create_private_dir(&paths::data_dir());
+    }
     // Long-running modes mirror stdout logging to {data_dir}/logs — a headed
     // app launched from Finder has no visible stdout, which left every sync
     // wedge report ("stale until restart") with zero diagnostics even though
@@ -237,6 +242,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     if long_running {
+        // Older installs created the data dir and its databases readable by
+        // other users on this machine; narrow them on every engine start.
+        let report = paths::tighten_data_dir(&paths::data_dir());
+        if !report.changed.is_empty() {
+            tracing::info!(
+                count = report.changed.len(),
+                "data dir: made files and folders private to this user"
+            );
+        }
+        for (path, error) in &report.failed {
+            tracing::warn!(path = %path.display(), %error, "data dir: couldn't make private");
+        }
         // Finder launches have no visible stderr. Mirror the panic location
         // and backtrace into the same rotating log as engine diagnostics.
         let default_hook = std::panic::take_hook();
@@ -555,11 +572,21 @@ fn open_log_file(mode: &str) -> Option<std::fs::File> {
 
 /// Dir-parameterized body of [`open_log_file`] (unit-testable without env).
 fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> {
-    std::fs::create_dir_all(dir).ok()?;
+    paths::create_private_dir(dir).ok()?;
     let path = dir.join(format!("godspeed-{mode}.log"));
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
+        // Logs carry prompts and paths: only this user may read them.
+        let create = |path: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+        };
         // Probe the CURRENT inode for a live writer before touching it.
         let preexisting = path.exists();
         let existing = std::fs::OpenOptions::new()
@@ -567,15 +594,13 @@ fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> 
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
             .open(&path)
             .ok()?;
         let rc = unsafe { libc::flock(existing.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             // A live process owns the canonical log — leave it alone.
-            return std::fs::File::create(
-                dir.join(format!("godspeed-{mode}.{}.log", std::process::id())),
-            )
-            .ok();
+            return create(&dir.join(format!("godspeed-{mode}.{}.log", std::process::id()))).ok();
         }
         // No live writer: rotate, create fresh, and lock it as ours. (The
         // probe's flock dies with `existing`; a first-ever launch has nothing
@@ -584,7 +609,7 @@ fn open_log_file_in(dir: &std::path::Path, mode: &str) -> Option<std::fs::File> 
         if preexisting {
             let _ = std::fs::rename(&path, dir.join(format!("godspeed-{mode}.log.old")));
         }
-        let file = std::fs::File::create(&path).ok()?;
+        let file = create(&path).ok()?;
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         sweep_stale_pid_logs(dir, mode);
         Some(file)
@@ -625,6 +650,22 @@ mod log_file_tests {
             "rotation resumes"
         );
         drop(third);
+    }
+
+    #[test]
+    fn logs_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("logs");
+        let log = open_log_file_in(&dir, "headless").expect("log");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("godspeed-headless.log")), 0o600);
+        // The pid-suffixed overflow file of a second launch too.
+        let second = open_log_file_in(&dir, "headless").expect("second log");
+        let overflow = dir.join(format!("godspeed-headless.{}.log", std::process::id()));
+        assert_eq!(mode(&overflow), 0o600);
+        drop((log, second));
     }
 }
 
