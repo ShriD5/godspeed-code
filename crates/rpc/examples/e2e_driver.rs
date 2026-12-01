@@ -119,10 +119,21 @@ async fn main() {
         .parse()
         .expect("B port");
 
-    let a = connect_ws(&format!("ws://127.0.0.1:{a_port}"))
+    // Each engine's data dir, for its IPC token.
+    let token = |dir: Option<String>, name: &str| {
+        let dir = dir.unwrap_or_else(|| fail(&format!("pass device {name}'s data dir")));
+        zeron_rpc::IpcCredential::Owner(
+            zeron_rpc::IpcSecret::load(std::path::Path::new(&dir))
+                .unwrap_or_else(|err| fail(&format!("device {name} IPC token: {err}"))),
+        )
+    };
+    let a_token = token(args.next(), "A");
+    let b_token = token(args.next(), "B");
+
+    let a = connect_ws(&format!("ws://127.0.0.1:{a_port}"), &a_token)
         .await
         .unwrap_or_else(|err| fail(&format!("connect device A ipc :{a_port}: {err}")));
-    let b = connect_ws(&format!("ws://127.0.0.1:{b_port}"))
+    let b = connect_ws(&format!("ws://127.0.0.1:{b_port}"), &b_token)
         .await
         .unwrap_or_else(|err| fail(&format!("connect device B ipc :{b_port}: {err}")));
 

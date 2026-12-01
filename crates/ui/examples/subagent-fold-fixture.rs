@@ -123,7 +123,7 @@ fn main() -> anyhow::Result<()> {
     )?;
     core.workspace.rename_chat("subagents", "Tool fold audit")?;
     let data = temp.path().join("ui");
-    std::fs::create_dir(&data)?;
+    std::fs::create_dir_all(&data)?;
     // The viewport reads the IPC bearer from its own data dir.
     let ipc_port = port();
     let _ipc = runtime.block_on(zeron_engine::serve_ipc(ipc_port, &data, core.rpc_service()))?;

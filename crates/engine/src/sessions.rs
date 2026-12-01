@@ -380,9 +380,11 @@ struct Inner {
     /// Per chat: messages a Stop cancelled while they were still on their
     /// way (see [`SessionsEngine::cancel_sent_messages`]).
     cancelled_sends: Mutex<HashMap<String, std::collections::HashSet<String>>>,
-    /// Loopback IPC port this engine serves, once known (0 = not serving):
-    /// what the injected `godspeed mcp` server dials back into.
-    ipc_port: std::sync::atomic::AtomicU16,
+    /// The loopback IPC endpoint this engine serves, once known: what the
+    /// injected `godspeed mcp` server dials back into.
+    ipc: std::sync::RwLock<Option<IpcEndpoint>>,
+    /// The webhook listener's port, once bound (0 = webhooks on the IPC port).
+    hooks_port: std::sync::atomic::AtomicU16,
     /// The desktop window serving `preview_*` actions, shared with every RPC
     /// service. A run started with no window attached gets no preview tools.
     preview_driver: crate::preview_driver::PreviewDriverHub,
@@ -479,7 +481,8 @@ impl SessionsEngine {
                 device_id,
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 cancelled_sends: Mutex::new(HashMap::new()),
-                ipc_port: std::sync::atomic::AtomicU16::new(0),
+                ipc: std::sync::RwLock::new(None),
+                hooks_port: std::sync::atomic::AtomicU16::new(0),
                 preview_driver: Default::default(),
                 journal,
                 registry,
@@ -507,12 +510,21 @@ impl SessionsEngine {
         self.inner.voice.clone()
     }
 
-    /// Record the loopback IPC port this engine serves. Runs started after
-    /// this carry Godspeed's MCP server (see [`Inner::zeron_mcp`]); until then —
-    /// or with 0 — agents get no Godspeed tools rather than a dead server.
-    pub fn set_ipc_port(&self, port: u16) {
+    /// Record the loopback IPC endpoint this engine serves. Runs started
+    /// after this carry Godspeed's MCP server (see [`Inner::zeron_mcp`]);
+    /// until then agents get no Godspeed tools rather than a dead server.
+    pub fn set_ipc(&self, endpoint: IpcEndpoint) {
+        *self
+            .inner
+            .ipc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint);
+    }
+
+    /// Record the port webhooks are served on (see `serve_ipc_on`).
+    pub fn set_hooks_port(&self, port: u16) {
         self.inner
-            .ipc_port
+            .hooks_port
             .store(port, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -521,11 +533,16 @@ impl SessionsEngine {
         self.inner.preview_driver.clone()
     }
 
-    /// The loopback IPC port recorded by [`Self::set_ipc_port`], if any.
+    /// The loopback IPC port recorded by [`Self::set_ipc`], if any.
     pub fn ipc_port(&self) -> Option<u16> {
+        self.inner.ipc_endpoint().map(|endpoint| endpoint.port)
+    }
+
+    /// The webhook port recorded by [`Self::set_hooks_port`], if any.
+    pub fn hooks_port(&self) -> Option<u16> {
         match self
             .inner
-            .ipc_port
+            .hooks_port
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             0 => None,
@@ -2266,18 +2283,32 @@ impl Inner {
     /// spend prompt tokens on them every turn. Decided once per process: the
     /// tool list stays fixed for the run, which keeps the prompt cache intact.
     fn zeron_mcp(&self, chat_id: &str) -> Option<zeron_proto::McpServer> {
-        let port = self.ipc_port.load(std::sync::atomic::Ordering::Relaxed);
-        if port == 0 {
-            return None;
-        }
+        let endpoint = self.ipc_endpoint()?;
         let command = std::env::current_exe().ok()?.to_str()?.to_owned();
+        // The run authenticates as its chat, never as the owner: the engine
+        // enforces that chat's access limits on everything it asks for.
+        let capability_file = match endpoint.write_capability(chat_id) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(chat_id, %error, "could not write the run's MCP capability; no Godspeed tools this run");
+                return None;
+            }
+        };
         Some(zeron_mcp_server(
             command,
-            port,
+            endpoint.port,
             chat_id,
             &self.device_id,
             self.preview_driver.attached(),
+            &capability_file,
         ))
+    }
+
+    fn ipc_endpoint(&self) -> Option<IpcEndpoint> {
+        self.ipc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
@@ -3298,18 +3329,70 @@ fn cursor_unstarted_history(
     ))
 }
 
+/// The engine's local IPC endpoint as agent runs see it.
+#[derive(Debug, Clone)]
+pub struct IpcEndpoint {
+    pub port: u16,
+    pub secret: zeron_rpc::IpcSecret,
+    /// Per-chat capability files (0700): `{data_dir}/ipc-capabilities`.
+    pub capability_dir: std::path::PathBuf,
+}
+
+impl IpcEndpoint {
+    /// The endpoint for `port`, with the install's IPC secret (created on
+    /// first start) from `data_dir`.
+    pub fn open(port: u16, data_dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            port,
+            secret: zeron_rpc::IpcSecret::load_or_create(data_dir)?,
+            capability_dir: data_dir.join("ipc-capabilities"),
+        })
+    }
+
+    /// Write `chat_id`'s capability where its run's MCP server reads it.
+    /// The file name is a digest, so no chat id can name a path.
+    pub fn write_capability(&self, chat_id: &str) -> std::io::Result<std::path::PathBuf> {
+        use sha2::Digest as _;
+        create_private_dir(&self.capability_dir)?;
+        let name = hex_digest(&sha2::Sha256::digest(chat_id.as_bytes())[..16]);
+        let path = self.capability_dir.join(format!("{name}.cap"));
+        self.secret.chat_capability(chat_id).write_file(&path)?;
+        Ok(path)
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// The `godspeed mcp` server entry for a run of `chat_id` (see [`Inner::zeron_mcp`]).
+/// It authenticates with the chat's capability file, not the IPC token.
 fn zeron_mcp_server(
     command: String,
     port: u16,
     chat_id: &str,
     device_id: &str,
     preview_window: bool,
+    capability_file: &std::path::Path,
 ) -> zeron_proto::McpServer {
     let mut env: std::collections::BTreeMap<String, String> = [
         ("GODSPEED_IPC_PORT".to_owned(), port.to_string()),
         ("GODSPEED_CHAT_ID".to_owned(), chat_id.to_owned()),
         ("GODSPEED_DEVICE_ID".to_owned(), device_id.to_owned()),
+        (
+            zeron_rpc::auth::CAPABILITY_FILE_ENV.to_owned(),
+            capability_file.to_string_lossy().into_owned(),
+        ),
     ]
     .into_iter()
     .collect();
@@ -4976,13 +5059,20 @@ mod tests {
 
     #[test]
     fn the_mcp_server_leaves_preview_tools_out_without_a_window() {
+        let cap = std::path::Path::new("/data/ipc-capabilities/x.cap");
         let windowed =
-            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", true);
+            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", true, cap);
         assert_eq!(windowed.args, ["mcp"]);
         assert_eq!(windowed.env["GODSPEED_CHAT_ID"], "chat-1");
+        assert_eq!(
+            windowed.env[zeron_rpc::auth::CAPABILITY_FILE_ENV],
+            "/data/ipc-capabilities/x.cap"
+        );
         assert!(!windowed.env.contains_key(zeron_proto::MCP_PREVIEW_ENV));
+        // The run never sees the install's IPC token itself.
+        assert!(windowed.env.keys().all(|k| !k.contains("TOKEN")));
         let headless =
-            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", false);
+            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", false, cap);
         assert_eq!(headless.env[zeron_proto::MCP_PREVIEW_ENV], "0");
     }
 

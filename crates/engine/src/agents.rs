@@ -503,7 +503,8 @@ impl Agents {
         self.inner.tick(now).await
     }
 
-    /// `POST /hooks/agents/{id}/{token}` on the IPC port. Unknown agents and
+    /// `POST /hooks/agents/{id}/{token}` on the webhook port (or, for URLs
+    /// from before it existed, the IPC port). Unknown agents and
     /// wrong tokens both answer 404 so the endpoint doesn't confirm ids.
     pub async fn handle_webhook(&self, request: HttpRequest) -> HttpResponse {
         let inner = &self.inner;
@@ -735,9 +736,12 @@ impl Inner {
             draft: agent.draft.clone(),
             workspace_path: agent.workspace_path.clone(),
             memory_path: self.memory_path(&agent.id).to_string_lossy().into_owned(),
+            // The webhook listener serves nothing but `/hooks/*`, so it is
+            // the address to tunnel; the IPC port only when it isn't bound.
             webhook_url: self
                 .sessions
-                .ipc_port()
+                .hooks_port()
+                .or_else(|| self.sessions.ipc_port())
                 .map(|port| format!("http://127.0.0.1:{port}{webhook_path}")),
             webhook_path,
             paused_reason: agent.paused_reason.clone(),
