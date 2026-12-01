@@ -23,7 +23,7 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
-| 2026-12-01 | Preview captures can be attached to the chat from the saved-capture toast (`9c71170305`) | PR #TBD (a Screenshot to chat button in the browser toolbar stages the visible page as the draft's next image) |
+| 2026-12-01 | Preview captures can be attached to the chat from the saved-capture toast (`9c71170305`) | PR #131 (a Screenshot to chat button in the browser toolbar stages the visible page as the draft's next image) |
 | 2026-12-01 | Agents can open a PR for a branch in another worktree (`d7a0bf6323`); `pull_request_create` no longer reports failure after it opened or pushed (`af284ac21f`) | queued (with the agent PR/CI MCP tools, 5d05902ddd) |
 | 2026-12-01 | MCP servers can use an OAuth client you registered (`2fa9cfc810`) | queued (with MCP sign-in from its auth warning, 669d8941e2) |
 | 2026-12-01 | A stopped turn folds like any other once a newer turn has run, labelled "You stopped after …" (`4244492908`) | queued (check `transcript.rs` turn folding for interrupted turns) |
