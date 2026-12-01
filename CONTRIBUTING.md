@@ -70,8 +70,9 @@ eligible.
 
 ### Running a dev build next to an installed Godspeed
 
-The installed app holds the default data directory (`~/.godspeed`) and IPC port (27654). Give your
-dev build its own so the two never share state:
+The installed app holds the default data directory (`~/.godspeed`), IPC port (27654) and webhook
+port (27655, the IPC port + 1 unless `GODSPEED_HOOKS_PORT` is set). Give your dev build its own so
+the two never share state:
 
 ```sh
 GODSPEED_DATA_DIR=~/.godspeed-dev GODSPEED_IPC_PORT=27700 cargo run -p godspeed
