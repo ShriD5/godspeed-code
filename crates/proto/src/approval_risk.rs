@@ -485,6 +485,11 @@ fn segment_risk(segment: &Segment, scope: &Scope) -> ApprovalRisk {
     while at < words.len() && is_assignment(&words[at]) {
         at += 1;
     }
+    // `LD_PRELOAD=… ls` runs more than `ls`: a variable that loads code or
+    // picks a helper program lifts even a read-only command.
+    if words[..at].iter().any(|w| is_exec_assignment(w)) {
+        risk = risk.max(ApprovalRisk::Medium);
+    }
     // A bare `env` or `printenv` dumps the environment, secrets included.
     if words.len() == at && at > 0 {
         return risk.max(ApprovalRisk::Medium);
@@ -497,6 +502,9 @@ fn segment_risk(segment: &Segment, scope: &Scope) -> ApprovalRisk {
     if WRAPPERS.contains(&program) {
         if args.is_empty() && program == "env" {
             return ApprovalRisk::High;
+        }
+        if args.iter().any(|a| is_exec_assignment(a)) {
+            risk = risk.max(ApprovalRisk::Medium);
         }
         let rest = Segment {
             words: args
@@ -512,6 +520,47 @@ fn segment_risk(segment: &Segment, scope: &Scope) -> ApprovalRisk {
         return ApprovalRisk::High;
     }
     risk.max(program_risk(program, args, scope))
+}
+
+/// Environment variables that load code into a process or name a program
+/// for it to run: the dynamic loader's, git's, pagers and editors, and the
+/// interpreters' startup hooks.
+const EXEC_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_"];
+const EXEC_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "IFS",
+    "PAGER",
+    "MANPAGER",
+    "EDITOR",
+    "VISUAL",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "PROMPT_COMMAND",
+    "ZDOTDIR",
+    "SSH_ASKPASS",
+    "SUDO_ASKPASS",
+    "BROWSER",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "RIPGREP_CONFIG_PATH",
+];
+
+/// A `NAME=value` word whose variable is in [`EXEC_ENV_NAMES`] or starts
+/// with one of [`EXEC_ENV_PREFIXES`].
+fn is_exec_assignment(word: &str) -> bool {
+    is_assignment(word)
+        && word.split_once('=').is_some_and(|(name, _)| {
+            EXEC_ENV_NAMES.contains(&name) || EXEC_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+        })
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -569,8 +618,43 @@ fn program_risk(program: &str, args: &[String], scope: &Scope) -> ApprovalRisk {
         "go" => subcommand_risk(args, &["install", "get"]),
         "uv" => subcommand_risk(args, &["add", "pip", "tool", "publish"]),
         "poetry" => subcommand_risk(args, &["add", "publish", "install"]),
-        program if READ_ONLY.contains(&program) => ApprovalRisk::Low,
+        program if READ_ONLY.contains(&program) => read_only_flag_risk(program, args),
         _ => ApprovalRisk::Medium,
+    }
+}
+
+/// A read-only program is Low unless a flag makes it run another program or
+/// write a file (`rg --pre`, `fd -x`, `sort -o`, `uniq in out` …).
+fn read_only_flag_risk(program: &str, args: &[String]) -> ApprovalRisk {
+    let long = |names: &[&str]| {
+        args.iter().any(|a| {
+            names
+                .iter()
+                .any(|n| a == n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('=')))
+        })
+    };
+    let short = |flags: &[char]| {
+        args.iter()
+            .any(|a| flags.iter().any(|f| is_short_flag_with(a, *f)))
+    };
+    let positionals = || path_args(args).count();
+    let runs_or_writes = match program {
+        "rg" => long(&["--pre"]),
+        "fd" => long(&["--exec", "--exec-batch"]) || short(&['x', 'X']),
+        "sort" => long(&["--output", "--compress-program"]) || short(&['o']),
+        "ag" | "bat" => long(&["--pager"]),
+        "tree" => short(&['o']),
+        "file" => short(&['C']),
+        "date" => long(&["--set"]) || args.iter().any(|a| a == "-s"),
+        // `uniq IN OUT` and `xxd IN OUT` write OUT.
+        "uniq" | "xxd" => positionals() >= 2,
+        "hostname" => positionals() >= 1,
+        _ => false,
+    };
+    if runs_or_writes {
+        ApprovalRisk::Medium
+    } else {
+        ApprovalRisk::Low
     }
 }
 
@@ -613,13 +697,55 @@ const GIT_READ_ONLY: &[&str] = &[
     "version",
 ];
 
+/// `git -c` keys that only change how output looks. Any other override may
+/// name a program for git to run (`core.pager`, `core.fsmonitor`,
+/// `diff.external`, `alias.*` …), so it is never Low.
+const GIT_COSMETIC_CONFIG: &[&str] = &[
+    "core.quotepath",
+    "core.abbrev",
+    "diff.noprefix",
+    "diff.mnemonicprefix",
+    "diff.renames",
+    "log.decorate",
+    "log.date",
+    "user.name",
+    "user.email",
+];
+const GIT_COSMETIC_CONFIG_SECTIONS: &[&str] = &["color.", "advice.", "column."];
+
+fn git_config_is_cosmetic(setting: &str) -> bool {
+    let key = setting
+        .split_once('=')
+        .map_or(setting, |(key, _)| key)
+        .trim()
+        .to_ascii_lowercase();
+    GIT_COSMETIC_CONFIG.contains(&key.as_str())
+        || GIT_COSMETIC_CONFIG_SECTIONS
+            .iter()
+            .any(|section| key.starts_with(section) && !key.contains("pager"))
+}
+
 fn git_risk(args: &[String]) -> ApprovalRisk {
     let mut rest = args.iter().map(String::as_str);
     let mut sub = None;
+    // Global options that run another program, whatever the subcommand.
+    let mut floor = ApprovalRisk::Low;
     while let Some(arg) = rest.next() {
         match arg {
-            "-C" | "-c" | "--git-dir" | "--work-tree" => {
+            "-c" => {
+                if !rest.next().is_some_and(git_config_is_cosmetic) {
+                    floor = ApprovalRisk::Medium;
+                }
+            }
+            "--config-env" => {
                 rest.next();
+                floor = ApprovalRisk::Medium;
+            }
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => {
+                rest.next();
+            }
+            flag if flag.starts_with("--config-env=") || flag.starts_with("--exec-path=") => {
+                floor = ApprovalRisk::Medium;
             }
             flag if flag.starts_with('-') => {}
             arg => {
@@ -629,10 +755,21 @@ fn git_risk(args: &[String]) -> ApprovalRisk {
         }
     }
     let Some(sub) = sub else {
-        return ApprovalRisk::Low;
+        return floor;
     };
-    let rest: Vec<&str> = rest.collect();
+    floor.max(git_subcommand_risk(sub, rest.collect()))
+}
+
+fn git_subcommand_risk(sub: &str, rest: Vec<&str>) -> ApprovalRisk {
     let has = |flags: &[&str]| rest.iter().any(|a| flags.contains(a));
+    // Read-only subcommands that can still write a file or run a pager.
+    let writes_or_runs = rest.iter().any(|a| {
+        *a == "--output"
+            || a.starts_with("--output=")
+            || *a == "--open-files-in-pager"
+            || a.starts_with("--open-files-in-pager=")
+            || (sub == "grep" && (*a == "-O" || a.starts_with("-O")))
+    });
     let forced = has(&["-f", "--force", "--force-with-lease"])
         || rest
             .iter()
@@ -663,6 +800,7 @@ fn git_risk(args: &[String]) -> ApprovalRisk {
         "stash" if rest.first().is_some_and(|a| *a == "list" || *a == "show") => ApprovalRisk::Low,
         "config" if has(&["--get", "--list", "-l", "--get-all"]) => ApprovalRisk::Low,
         "reflog" if rest.is_empty() || rest.first() == Some(&"show") => ApprovalRisk::Low,
+        sub if GIT_READ_ONLY.contains(&sub) && writes_or_runs => ApprovalRisk::Medium,
         sub if GIT_READ_ONLY.contains(&sub) => ApprovalRisk::Low,
         _ => ApprovalRisk::Medium,
     }
@@ -694,10 +832,8 @@ fn find_risk(args: &[String], scope: &Scope) -> ApprovalRisk {
             .max(ApprovalRisk::Medium);
     }
     if args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint"
-        )
+        matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls")
+            || a.starts_with("-fprint")
     }) {
         return ApprovalRisk::Medium;
     }
@@ -858,6 +994,46 @@ mod tests {
             ("security find-generic-password -s x", High),
             // Templates are documentation.
             ("cat .env.example", Low),
+            // Git config overrides that can run a program.
+            ("git -c core.fsmonitor=./x status", Medium),
+            ("git -c core.pager=./x log", Medium),
+            ("git -c core.sshCommand=./x status", Medium),
+            ("git -c diff.external=./x diff", Medium),
+            ("git -c alias.st=!./x st", Medium),
+            ("git --config-env core.pager=X log", Medium),
+            ("git --config-env=core.pager=X log", Medium),
+            ("git --exec-path=/tmp status", Medium),
+            ("git -c color.ui=always diff", Low),
+            ("git -c core.quotepath=off status", Low),
+            // Environment that loads code or picks a helper program.
+            ("GIT_EXTERNAL_DIFF=./x git diff", Medium),
+            ("DYLD_INSERT_LIBRARIES=./x.dylib ls", Medium),
+            ("LD_PRELOAD=./x.so cat README.md", Medium),
+            ("PAGER=./x git log", Medium),
+            ("env LD_PRELOAD=./x.so ls", Medium),
+            ("LC_ALL=C sort names.txt", Low),
+            // Read-only tools with a flag that runs or writes.
+            ("rg --pre ./x pattern", Medium),
+            ("rg --pre=./x pattern", Medium),
+            ("fd -x rm", Medium),
+            ("fd -X rm", Medium),
+            ("fd --exec rm", Medium),
+            ("fd -e rs --exec-batch wc -l", Medium),
+            ("fd -e rs", Low),
+            ("sort -o src/lib.rs names.txt", Medium),
+            ("sort --output=src/lib.rs names.txt", Medium),
+            ("sort -u names.txt", Low),
+            ("git diff --output=patch.diff", Medium),
+            ("git log -p --output patch.diff", Medium),
+            ("git grep -O foo", Medium),
+            ("find . -name '*.rs' -execdir ./x {} +", Medium),
+            ("find . -ok rm {} \\;", Medium),
+            ("find . -fprintf out.txt '%p'", Medium),
+            ("find . -delete", Medium),
+            ("uniq in.txt out.txt", Medium),
+            ("uniq in.txt", Low),
+            ("date -u +%s", Low),
+            ("date -s 12:00", Medium),
         ];
         let failures: Vec<String> = table
             .iter()
