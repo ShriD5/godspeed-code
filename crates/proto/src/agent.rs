@@ -681,6 +681,17 @@ pub const SUBAGENT_INPUT_KEEP: [&str; 5] = [
 /// script Godspeed runs in a sandbox and renders natively.
 pub const VISUAL_MAX_BYTES: usize = 256 * 1024;
 pub const VISUAL_MAX_TITLE_CHARS: usize = 200;
+
+/// The first control character in a visual's script, as `(byte offset,
+/// byte)`. Scripts are Luau source text: tab, newline, carriage return,
+/// vertical tab and form feed are the only control bytes source needs, and
+/// anything else (a leading low byte especially) is refused before the
+/// script is run or stored.
+pub fn visual_script_control_byte(script: &str) -> Option<(usize, u8)> {
+    script.bytes().enumerate().find(|(_, b)| {
+        (*b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)) || *b == 0x7f
+    })
+}
 /// Files a visual may ship with (models, textures, environment maps).
 pub const VISUAL_MAX_ASSETS: usize = 16;
 pub const VISUAL_MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
@@ -1351,5 +1362,23 @@ mod todo_item_tests {
         assert_eq!(TodoStatus::parse("pending"), TodoStatus::Pending);
         assert_eq!(TodoStatus::parse("cancelled"), TodoStatus::Pending);
         assert_eq!(TodoStatus::parse(""), TodoStatus::Pending);
+    }
+}
+
+#[cfg(test)]
+mod visual_script_tests {
+    use super::visual_script_control_byte;
+
+    #[test]
+    fn control_bytes_are_found_and_whitespace_is_not() {
+        assert_eq!(
+            visual_script_control_byte("return ui.text 'x'\n\tlocal a = 1\r\n"),
+            None
+        );
+        for lead in (0u8..0x09).chain([0x0e, 0x1b, 0x7f]) {
+            let script = format!("{}return 1", lead as char);
+            assert_eq!(visual_script_control_byte(&script), Some((0, lead)));
+        }
+        assert_eq!(visual_script_control_byte("return 'a\u{0}'"), Some((9, 0)));
     }
 }
