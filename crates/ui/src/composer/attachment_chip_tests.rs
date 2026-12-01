@@ -110,6 +110,27 @@ fn pasting_images_numbers_them_and_mentions_each_at_the_caret(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
+fn a_preview_screenshot_joins_the_draft_as_the_next_image(cx: &mut gpui::TestAppContext) {
+    let (_dir, handle) = composer_focus_window(cx);
+    paste_images(&handle, cx, 1);
+    let png = png().bytes.clone();
+    handle
+        .update(cx, |composer, window, cx| {
+            window.blur();
+            composer.attach_screenshot(png, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(staged_names(&handle, cx), ["Image 1.png", "Image 2.png"]);
+    assert_eq!(attachment_mention_indices(&text(&handle, cx)), vec![1, 2]);
+    handle
+        .update(cx, |composer, window, cx| {
+            assert!(composer.input.read(cx).focus_handle.is_focused(window));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn one_undo_removes_a_paste_and_redo_restores_it(cx: &mut gpui::TestAppContext) {
     let (_dir, handle) = composer_focus_window(cx);
     paste_images(&handle, cx, 2);

@@ -4474,6 +4474,17 @@ impl Shell {
                     this.close_right_surface(RightSurface::Browser(id), window, cx)
                 }
                 crate::browser::BrowserEvent::AgentStopped => this.agent_preview_stopped(id, cx),
+                crate::browser::BrowserEvent::Screenshot(png) => {
+                    if this.panel_key(cx) == owner {
+                        if let Some(browser) = this.browsers.get(&id) {
+                            browser.read(cx).release_keyboard();
+                        }
+                        let png = png.clone();
+                        this.composer.update(cx, |composer, cx| {
+                            composer.attach_screenshot(png, window, cx)
+                        });
+                    }
+                }
                 crate::browser::BrowserEvent::Annotation {
                     annotation,
                     marker,

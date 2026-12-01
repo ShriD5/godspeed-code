@@ -722,10 +722,22 @@ impl Render for BrowserSurface {
         .when(can_annotate, |el| {
             el.on_click(cx.listener(|this, _, _, cx| this.toggle_annotation(cx)))
         });
+        let can_capture = self.can_capture();
+        let capture = crate::files::toolbar_button("browser-capture", "Screenshot to chat")
+            .when(!can_capture, |el| el.cursor_default().opacity(0.35))
+            .child(
+                icons::icon(icons::GALLERY)
+                    .size(px(surface_chrome::ICON_SIZE))
+                    .text_color(theme.text_muted),
+            )
+            .when(can_capture, |el| {
+                el.on_click(cx.listener(|this, _, _, cx| this.capture_to_chat(cx)))
+            });
         let toolbar = surface_chrome::toolbar(&theme)
             .when(!external, |el| el.child(back).child(forward).child(reload))
             .child(address)
             .when(!external, |el| el.child(annotate))
+            .when(cfg!(target_os = "macos"), |el| el.child(capture))
             .child(open);
 
         let body = div()

@@ -7173,6 +7173,26 @@ impl Composer {
         number
     }
 
+    /// Stage a preview capture as an image in the current draft.
+    pub(crate) fn attach_screenshot(
+        &mut self,
+        png: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stage_in_background(
+            move || {
+                vec![Ok(attachments::stage_png_bytes(
+                    "screenshot.png".into(),
+                    png,
+                ))]
+            },
+            cx,
+        );
+        let handle = self.input.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+    }
+
     /// Tell the browser which annotation numbers the draft still holds, so
     /// markers of removed or sent chips leave the page.
     fn sync_annotation_marks(&mut self, cx: &mut Context<Self>) {

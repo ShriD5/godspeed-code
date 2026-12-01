@@ -4,7 +4,7 @@ A Godspeed always-on agent ("T3 watch") reviews new T3 Code commits and releases
 (github.com/pingdotgg/t3code), decides which features are worth having in Godspeed, implements the
 best one natively per run, and opens a pull request for review. It never merges.
 
-Reviewed T3 through: pingdotgg/t3code@3e03072eb6 (2026-11-12)
+Reviewed T3 through: pingdotgg/t3code@ed721f7fb8 (2026-12-01)
 
 ## Rules
 
@@ -23,6 +23,16 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
+| 2026-12-01 | Preview captures can be attached to the chat from the saved-capture toast (`9c71170305`) | PR #TBD (a Screenshot to chat button in the browser toolbar stages the visible page as the draft's next image) |
+| 2026-12-01 | Agents can open a PR for a branch in another worktree (`d7a0bf6323`); `pull_request_create` no longer reports failure after it opened or pushed (`af284ac21f`) | queued (with the agent PR/CI MCP tools, 5d05902ddd) |
+| 2026-12-01 | MCP servers can use an OAuth client you registered (`2fa9cfc810`) | queued (with MCP sign-in from its auth warning, 669d8941e2) |
+| 2026-12-01 | A stopped turn folds like any other once a newer turn has run, labelled "You stopped after …" (`4244492908`) | queued (check `transcript.rs` turn folding for interrupted turns) |
+| 2026-12-01 | Whitespace-only replies show "(empty response)" (`f58dcc2f9f`) | queued (Godspeed shows nothing for an empty final reply) |
+| 2026-12-01 | Keep the ACP inactivity deadline when steering a silent turn (`a8f897e644`); resume Antigravity 404s after a mid-turn steer (`479c0424b3`) | skipped (Godspeed queues ACP sends during a turn instead of steering, so the `prompt_idle` watchdog is not reset by a steer) |
+| 2026-12-01 | Clicking the right-panel toggle to close it returns focus to the chat input (`df1448ed36`, `ed2e9d9a8f`) | skipped (`navigation_focus_fallback` already restores focus to the composer when the pane unmounts) |
+| 2026-12-01 | Claude models tagged `[1m]` learn the window Claude Code reports (`765cb86dc1`) | skipped (`claude/normalize.rs` reads the window by the assistant frame's model, which has no `[1m]` suffix) |
+| 2026-12-01 | Grok Build SDK replaces the Grok ACP adapter (`2576936451`); GitCafe issues (`130c545c34`) | skipped (no Grok or GitCafe integration in Godspeed) |
+| 2026-12-01 | ~320 minor fixes: translations, mobile, workflows, issues and PR pages, URL params, Unicode/emoji truncation, shell-quote labels, terminal links, Markdown chunking, file previews, Codex/OpenCode/Cursor parsing, webhook filters | skipped (internal/minor) |
 | 2026-11-12 | Regenerate a thread's title from the thread menu, now also from a bindable shortcut; the regenerate prompt reads the whole conversation and the previous title (`cfb7cae2b9`, `ThreadTitleRegenerationService`) | PR #106 |
 | 2026-11-12 | Reply to an assistant response from its hover actions, quoting it into the composer (`c0f85e7f79`); a quote in a sent message shows as an inset card (`1a8ecc64b7`) | queued (we quote a text selection with Ask; no whole-response Reply, and sent quotes render as plain blockquotes) |
 | 2026-11-12 | A steer that cuts off a streaming Claude reply marks it interrupted (`c7618f6c10`); final replies stay visible after steering (`836b86a5d6`); a model change sent with a Claude steer applies to the running turn (`5984bbb36e`) | queued (check `harness/src/claude` steer path) |
