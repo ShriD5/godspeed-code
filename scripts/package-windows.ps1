@@ -70,7 +70,15 @@ try {
     $out = Join-Path $root 'target/package'
     $arch = Get-WindowsPackageArch $probe.FileName
     $stage = Join-Path $out "godspeed-$version-windows-$arch"
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    # Remove-Item -Recurse can stop with "The directory is not empty" on a
+    # stage left by an earlier run (CI restored one from its cache), so clear
+    # it with rd and retry a few times before giving up.
+    $stageFull = [IO.Path]::GetFullPath($stage)
+    for ($try = 1; (Test-Path -LiteralPath $stageFull) -and $try -le 5; $try++) {
+        cmd /c rd /s /q "$stageFull"
+        if (Test-Path -LiteralPath $stageFull) { Start-Sleep -Seconds 2 }
+    }
+    if (Test-Path -LiteralPath $stageFull) { throw "Could not clear the old stage $stageFull" }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath './target/release/godspeed.exe' -Destination (Join-Path $stage 'godspeed.exe')
     @{ releases_url = $ReleasesUrl } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $stage 'zeron-update.json')
