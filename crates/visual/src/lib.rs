@@ -31,6 +31,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
 pub use assets::Assets;
@@ -187,6 +188,7 @@ impl Visual {
         let ui: Table = lua
             .load(include_str!("prelude.luau"))
             .set_name("=ui")
+            .set_mode(ChunkMode::Text)
             .eval()?;
         ui.set(
             "fmt",
@@ -222,7 +224,14 @@ impl Visual {
             result
         };
         randomseed.call::<()>(seed)?;
-        let returned = call(&|| lua.load(source).set_name("=visual").eval::<Value>())?;
+        // Text only: Luau runs bytecode unverified, so a chunk that merely
+        // starts with a low byte must never be taken for a compiled one.
+        let returned = call(&|| {
+            lua.load(source)
+                .set_name("=visual")
+                .set_mode(ChunkMode::Text)
+                .eval::<Value>()
+        })?;
         let view = match returned {
             Value::Function(view) => view,
             Value::Table(tree) => lua.create_function(move |_, ()| Ok(tree.clone()))?,
