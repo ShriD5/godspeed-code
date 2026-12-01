@@ -118,17 +118,26 @@ fn plain_executable(path: PathBuf) -> PathBuf {
 }
 
 /// Dotted `thread/start` config overrides that add an injected MCP server
-/// to the user's `mcp_servers` table.
-fn codex_mcp_overrides(mcp: &zeron_proto::McpServer) -> Vec<(String, Value)> {
+/// to the user's `mcp_servers` table. `approval_policy` is the run's wire
+/// policy (see [`access_policy`]).
+fn codex_mcp_overrides(
+    mcp: &zeron_proto::McpServer,
+    approval_policy: &str,
+) -> Vec<(String, Value)> {
     let key = |field: &str| format!("mcp_servers.{}.{field}", mcp.name);
-    vec![
+    let mut overrides = vec![
         (key("command"), mcp.command.clone().into()),
         (key("args"), json!(mcp.args)),
         (key("env"), json!(mcp.env)),
-        // `never` forbids approval prompts; explicitly approve our injected
-        // server's tools so Codex does not reject calls that need approval.
-        (key("default_tools_approval_mode"), "approve".into()),
-    ]
+    ];
+    // `never` (Full access) forbids approval prompts, so Codex would reject
+    // our injected server's tools outright; pre-approve them there only.
+    // Every other mode keeps Codex's own approval for them, so the user
+    // still sees what the agent asks Godspeed to do.
+    if approval_policy == "never" {
+        overrides.push((key("default_tools_approval_mode"), "approve".into()));
+    }
+    overrides
 }
 
 /// A ready-to-spawn `codex login` command for the engine's account flow.
@@ -1121,7 +1130,7 @@ async fn run_session(session: Session) {
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .expect("thread/start config overrides are an object");
-            overrides.extend(codex_mcp_overrides(mcp));
+            overrides.extend(codex_mcp_overrides(mcp, approval_policy));
         }
         p.insert("approvalPolicy".into(), approval_policy.into());
         p.insert("sandbox".into(), sandbox_mode(start_sandbox).into());
@@ -2738,7 +2747,7 @@ mod mcp_injection_tests {
                 .collect(),
         };
         let overrides: serde_json::Map<String, Value> =
-            codex_mcp_overrides(&mcp).into_iter().collect();
+            codex_mcp_overrides(&mcp, "never").into_iter().collect();
         assert_eq!(overrides["mcp_servers.godspeed.command"], "/opt/godspeed/godspeed");
         assert_eq!(overrides["mcp_servers.godspeed.args"], json!(["mcp"]));
         assert_eq!(
@@ -2749,6 +2758,25 @@ mod mcp_injection_tests {
             overrides["mcp_servers.godspeed.default_tools_approval_mode"],
             "approve"
         );
+    }
+
+    #[test]
+    fn godspeed_tools_are_pre_approved_only_under_full_access() {
+        let mcp = zeron_proto::McpServer {
+            name: "godspeed".into(),
+            command: "/opt/godspeed/godspeed".into(),
+            args: vec!["mcp".into()],
+            env: Default::default(),
+        };
+        let key = "mcp_servers.godspeed.default_tools_approval_mode";
+        // The policies `access_policy` hands out: only Full access's `never`
+        // pre-approves.
+        let policies = [("untrusted", false), ("on-request", false), ("never", true)];
+        for (policy, approved) in policies {
+            let overrides: serde_json::Map<String, Value> =
+                codex_mcp_overrides(&mcp, policy).into_iter().collect();
+            assert_eq!(overrides.contains_key(key), approved, "{policy}");
+        }
     }
 }
 
