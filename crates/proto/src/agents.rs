@@ -111,9 +111,10 @@ pub struct AgentSummary {
     pub workspace_path: String,
     /// `{data_dir}/agents/{id}/MEMORY.md` on the hosting device.
     pub memory_path: String,
-    /// Path + secret token on the engine's local IPC port; `POST` to fire.
+    /// Path + secret token; `POST` to fire.
     pub webhook_path: String,
-    /// `webhook_path` on `127.0.0.1` when this engine serves IPC.
+    /// `webhook_path` on `127.0.0.1` at the engine's webhook port (27655 by
+    /// default; it serves nothing but webhooks, so it is the one to tunnel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
     /// Set after repeated failures; scheduling stops until re-enabled.
