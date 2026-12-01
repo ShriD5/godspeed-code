@@ -13791,6 +13791,8 @@ dependencies = [
  "futures",
  "gethostname",
  "globset",
+ "hex",
+ "hmac",
  "ignore",
  "image",
  "jobserver",
