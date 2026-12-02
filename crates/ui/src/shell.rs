@@ -582,6 +582,14 @@ pub fn apply_keymap(
         // action (text fields bind their own); a terminal keeps the key.
         KeyBinding::new(&platform_combo("mod-z"), crate::composer::Undo, None),
         KeyBinding::new(&platform_combo("mod-z"), gpui::NoAction, Some("Terminal")),
+        // Fixed: an unscoped binding ties in depth with one scoped to the
+        // focused context, and ties go to whichever was *added* later — so
+        // without this override the line above always wins once gpui-base's
+        // own "Input" cmd-z binding (registered earlier, by `gpui_base::init`)
+        // gets to the same depth. Re-declaring it here, after the fallback,
+        // lets a file editor's own Undo win instead of this being swallowed
+        // by the sidebar-lifecycle fallback above.
+        KeyBinding::new(&platform_combo("mod-z"), gpui_base::input::Undo, Some("Input")),
         KeyBinding::new(
             &valid_or_default(&keymap.open_model_picker, "mod-/"),
             OpenModelPicker,
@@ -20885,6 +20893,41 @@ mod settings_modal_regressions {
         shell.read_with(cx, |shell, _| {
             assert_eq!(shell.route, Route::Chat);
             assert_eq!(shell.settings.settings_section, SettingsSection::Devices);
+        });
+    }
+}
+
+#[cfg(test)]
+mod undo_keybinding_regressions {
+    use super::*;
+    use gpui::{Action as _, KeyContext, TestAppContext};
+
+    /// A file editor (and anything else built on gpui-base's text input)
+    /// declares its own "Input" key context and binds its own Undo there.
+    /// That binding ties in depth with the app-wide `⌘Z -> composer::Undo`
+    /// fallback meant for when nothing is focused, and depth ties go to
+    /// whichever binding was *added* to the keymap later. Regression: ⌘Z
+    /// resolved to the sidebar-lifecycle fallback even while a file editor
+    /// was focused, so the editor's own undo never ran.
+    #[gpui::test]
+    fn mod_z_in_an_input_context_resolves_to_the_inputs_own_undo(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            apply_keymap(cx, &KeymapConfig::default(), ComposerSendBehavior::default());
+            let keystroke = Keystroke::parse(&platform_combo("mod-z")).unwrap();
+            let mut focused_input = KeyContext::new_with_defaults();
+            focused_input.add("Input");
+            let keymap = cx.key_bindings();
+            let (bindings, _pending) = keymap
+                .borrow()
+                .bindings_for_input(&[keystroke], &[focused_input]);
+            let resolved = bindings
+                .first()
+                .expect("⌘Z must resolve to a binding when a text input is focused");
+            assert_eq!(
+                resolved.action().name(),
+                gpui_base::input::Undo.name(),
+                "the focused editor's own Undo should win over the global composer fallback"
+            );
         });
     }
 }
