@@ -14,15 +14,16 @@ use zeron_proto::chat_import::{
 };
 
 pub async fn import(
-    ipc_port: u16,
+    config: &zeron_engine::EngineConfig,
     source: ChatImportSource,
     dry_run: bool,
     projects: Vec<String>,
 ) -> anyhow::Result<()> {
+    let ipc_port = config.ipc_port;
     let projects: Vec<String> = projects.iter().map(|p| normalize(p)).collect();
-    let client = zeron_rpc::connect_ws(&format!("ws://127.0.0.1:{ipc_port}"))
-        .await
-        .ok();
+    let connected = crate::connect_engine(config).await;
+    let unreachable = connected.as_ref().err().map(ToString::to_string);
+    let client = connected.ok();
     if dry_run {
         let preview = match &client {
             Some(client) => client
@@ -45,7 +46,8 @@ pub async fn import(
     }
     let Some(client) = client else {
         anyhow::bail!(
-            "no engine listening on 127.0.0.1:{ipc_port}: open Godspeed or run `godspeed headless`, then retry"
+            "can't reach the engine on 127.0.0.1:{ipc_port} ({}): open Godspeed or run `godspeed headless`, then retry",
+            unreachable.unwrap_or_default()
         );
     };
     let request = ChatImportRequest {

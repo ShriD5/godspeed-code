@@ -153,7 +153,9 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
     );
     client.call(methods::FORK_SIDE_CHAT, params).await.unwrap();
     assert_eq!(target.doc().read_entries().unwrap().len(), 3);
-    core.sessions.set_ipc_port(27699);
+    let ipc_dir = tempfile::tempdir().unwrap();
+    let endpoint = zeron_engine::IpcEndpoint::open(27699, ipc_dir.path()).unwrap();
+    core.sessions.set_ipc(endpoint.clone());
     core.sessions
         .dispatch(
             "side",
@@ -198,6 +200,13 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
     assert_eq!(mcp.args, ["mcp"]);
     assert_eq!(mcp.env["GODSPEED_IPC_PORT"], "27699");
     assert_eq!(mcp.env["GODSPEED_CHAT_ID"], "side");
+    // The run authenticates as the side chat with a capability file, never
+    // with the install's IPC token.
+    let capability = zeron_rpc::ChatCapability::read_file(std::path::Path::new(
+        &mcp.env[zeron_rpc::auth::CAPABILITY_FILE_ENV],
+    ))
+    .unwrap();
+    assert_eq!(capability, endpoint.secret.chat_capability("side"));
     assert_eq!(mcp.env["GODSPEED_DEVICE_ID"], core.device_id);
     // No window is attached to this engine, so the preview tools stay out.
     assert_eq!(mcp.env[zeron_proto::MCP_PREVIEW_ENV], "0");
