@@ -56,7 +56,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Appearance | Diff color scheme | `settingsSearch.ts` ("Diff colors") | MISSING: diff colors come from the theme | low |
 | Appearance | Separate prompt font | `settingsSearch.ts` ("Prompt font", "Separate fonts") | PARTIAL: UI, code and terminal fonts (`settings/appearance.rs`) | low |
 | Appearance | Time format (relative or absolute, 12 or 24 hour); font smoothing; environment-identification badge | `apps/web/src/timestampFormat.ts`; `settingsSearch.ts` ("Time format", "Font smoothing", "Environment identification") | MISSING | low |
-| Sidebar | Auto-settle a thread when its PR merges; keep threads that have an open PR | `settingsSearch.ts` ("Auto-settle merged threads", "Keep threads with a PR"); `packages/contracts/src/settings.ts` (`sidebarAutoSettleOnMerge`) | PARTIAL: auto-settle after 1 day, 3 days or 1 week idle only (`crates/ui/src/settings/thread_lifecycle.rs`); no merged-PR trigger, no keep-PR rule | med |
+| Sidebar | Keep threads that have an open PR out of auto-settle | `settingsSearch.ts` ("Keep threads with a PR") | MISSING: merged PRs settle their chat (#137), but idle auto-settle doesn't spare open PRs | low |
 | Sidebar | Compact idle threads before the prompt cache expires | `packages/contracts/src/settings.ts` (`idleCompaction`); `settingsSearch.ts` ("Compact idle threads") | MISSING (T3-WATCH lists it as queued) | med |
 | Sidebar | Unsent-draft rows in the sidebar, with open and discard | `apps/web/src/components/sidebar/SidebarDraftBlock.tsx` | MISSING: drafts persist per chat but never appear as sidebar rows | low |
 | Agents | Sign in to an agent's MCP server from its auth warning | `669d8941e2` | MISSING: check how MCP auth failures show in Godspeed | med |
@@ -70,6 +70,8 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Composer | Hide or reorder models in the picker | `packages/contracts/src/settings.ts` (`hiddenModels`, `modelOrder`); `apps/web/src/modelPickerVisibility.ts` | MISSING: favorites only (`crates/ui/src/settings/composer.rs`) | med |
 | Composer | Model picker keys: Mod+1-9 inside the picker; Mod+Shift+arrows to switch provider | `packages/shared/src/keybindings.ts` (`modelPicker.*`) | PARTIAL: arrow-key navigation in the compact picker (`crates/ui/src/pickers/compact.rs`) | low |
 | Composer | Attach a pull request to the prompt as a context chip | `apps/web/src/components/composerContextPresentation.tsx`; `apps/web/src/components/chat/UserMessageContextChips.tsx` | MISSING | low |
+| Composer | `@` a project name to insert another project's folder path | T3 `d089b47919` (`packages/client-runtime/src/composerThreadItems.ts` `matchComposerProjectItems`) | MISSING: `@` searches the chat's workspace files only (`composer.rs` `FileMentionState`) | med |
+| Sidebar | Move a thread to another project; recover a missing workspace folder | T3 `cb1ea9a213` (`apps/server/src/project/ThreadWorkspaceService.ts`) | PARTIAL: MCP `set_chat_project`; check for a UI action | med |
 | Composer | Code block language picker in the composer | `apps/web/src/components/chat/ComposerCodeBlockLanguagePicker.tsx` | MISSING | low |
 | Composer | Show skills in the slash menu (toggle) | `settingsSearch.ts` ("Show skills in slash menu") | MISSING as a setting | low |
 | Chat | Add a pull request's review comments to the composer as context | `apps/web/src/components/chat/` (`f08d8dd0a5`) | MISSING: PR threads are answered from the PR pane only | low |
@@ -235,6 +237,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
+| Settle a chat when the pull request it opened merges, even while snoozed (Settings → General, on by default; pinned, unread and running chats wait) | #137 |
 | Snooze a chat indefinitely: until the user wakes it or new activity does (row menu and bulk bar) | #121 |
 | Cycle terminals from the keyboard (Cmd+Shift+] / [ on macOS, Ctrl+Alt+] / [ elsewhere) while one is focused: the drawer's tabs, or the right pane's terminal tabs; rebindable under Panels | #118 |
 | A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |

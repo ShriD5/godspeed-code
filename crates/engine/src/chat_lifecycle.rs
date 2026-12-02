@@ -1,6 +1,7 @@
 //! Thread lifecycle timers for the chats this engine hosts: a snoozed chat
-//! wakes when its snooze ends, and, when the device opts in, an idle chat
-//! settles after a number of days without activity.
+//! wakes when its snooze ends, a chat whose pull request merged settles
+//! (snoozed or not), and, when the device opts in, an idle chat settles after
+//! a number of days without activity.
 //!
 //! Like usage-limit recovery, nothing about the schedule lives in memory:
 //! every tick re-derives it from the registry rows, re-reading the wall clock
@@ -31,6 +32,9 @@ use crate::workspace_host::WorkspaceHost;
 const MAX_SLEEP: Duration = Duration::from_secs(5 * 60);
 const SETTINGS_FILE: &str = "chat-lifecycle.json";
 
+/// Chat ids whose pull request merged, with when the merge was seen.
+pub type MergedChats = Arc<dyn Fn() -> HashMap<String, DateTime<Utc>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ChatLifecycleService {
     inner: Arc<Inner>,
@@ -41,6 +45,7 @@ struct Inner {
     settings: Mutex<ChatLifecycleSettings>,
     device_id: String,
     workspace: WorkspaceHost,
+    merged_chats: Mutex<Option<MergedChats>>,
     clock: Arc<dyn Clock>,
     wake: Notify,
     cancel: CancellationToken,
@@ -68,6 +73,7 @@ impl ChatLifecycleService {
                 settings_path,
                 device_id: workspace.device_id().to_string(),
                 workspace,
+                merged_chats: Mutex::new(None),
                 clock,
                 wake: Notify::new(),
                 cancel: CancellationToken::new(),
@@ -88,6 +94,12 @@ impl ChatLifecycleService {
         self.inner.cancel.cancel();
         self.inner.tasks.close();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.inner.tasks.wait()).await;
+    }
+
+    /// Where merged pull requests come from (the PR watch).
+    pub fn set_merged_chats(&self, merged: MergedChats) {
+        *lock(&self.inner.merged_chats) = Some(merged);
+        self.wake();
     }
 
     /// Re-plan now: a lifecycle or setting changed.
@@ -141,9 +153,14 @@ impl Inner {
                 return None;
             }
         };
-        let settle_after = lock(&self.settings)
+        let settings = *lock(&self.settings);
+        let settle_after = settings
             .auto_settle_after_days
             .map(|days| TimeDelta::days(i64::from(days)));
+        let merged = match lock(&self.merged_chats).clone() {
+            Some(merged) if settings.settle_merged_chats => merged(),
+            _ => HashMap::new(),
+        };
         let sessions: HashMap<String, Session> = self
             .workspace
             .read_sessions()
@@ -160,6 +177,17 @@ impl Inner {
             chat.device_id == self.device_id && chat.is_top_level() && !chat.archived
         });
         for chat in hosted {
+            // Activity after the merge (a new message, or the user bringing
+            // the chat back) keeps it where it is.
+            let merged = merged.get(&chat.id).is_some_and(|merged_at| {
+                last_activity(chat) < *merged_at
+                    && !pinned.contains(&chat.id)
+                    && idle(chat, sessions.get(&chat.id), now)
+            });
+            if merged && chat.lifecycle.state != LifecycleState::Settled {
+                self.replace(chat, LifecycleState::Settled, now);
+                continue;
+            }
             match chat.lifecycle.state {
                 LifecycleState::Snoozed { until } if until <= now => {
                     self.replace(chat, LifecycleState::Active, now);

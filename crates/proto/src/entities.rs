@@ -373,6 +373,10 @@ pub struct ChatLifecycleSettings {
     /// that predates the field leaves it on.
     #[serde(default = "default_true")]
     pub compact_idle_chats: bool,
+    /// Settle a chat once the pull request it opened merges, even while
+    /// snoozed. On by default; a writer that predates the field leaves it on.
+    #[serde(default = "default_true")]
+    pub settle_merged_chats: bool,
 }
 
 impl Default for ChatLifecycleSettings {
@@ -380,6 +384,7 @@ impl Default for ChatLifecycleSettings {
         Self {
             auto_settle_after_days: None,
             compact_idle_chats: true,
+            settle_merged_chats: true,
         }
     }
 }

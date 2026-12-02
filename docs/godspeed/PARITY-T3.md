@@ -151,7 +151,7 @@ directly comparable; the movers are listed below.
 | Lifecycle sections (Working / Snoozed / Settled) | 🟡 | user-named sections plus archive instead |
 | Status labels | 🟡 | Working, Input, Needs approval, Failed, Limited, Done, Queued, subagent pill; no unsent-draft |
 | Working duration and diff stats on rows | ❌ | `working_since_ms` exists in `client/src/session`, never rendered |
-| Settle, snooze, wake, auto-settle (inactivity, merged PR) | ❌ | |
+| Settle, snooze, wake, auto-settle (inactivity, merged PR) | ✅ | `engine/src/chat_lifecycle.rs`; a merged PR settles its chat via the PR watch (#137) |
 | Multi-select, drag-to-settle, undo toast with `mod+z` | ❌ | |
 | Drop files on a thread row | ❌ | drop works on the open chat only (`shell/chat_dropzone.rs`) |
 | Mark unread, copy thread reference or branch | ❌ | |
