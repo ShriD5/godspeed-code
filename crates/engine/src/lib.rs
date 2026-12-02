@@ -542,6 +542,10 @@ impl EngineCore {
         pr_watch.start();
         limit_recovery.start();
         let chat_lifecycle = chat_lifecycle::ChatLifecycleService::open(data_dir, workspace.clone());
+        chat_lifecycle.set_merged_chats({
+            let pr_watch = pr_watch.clone();
+            Arc::new(move || pr_watch.merged_chats())
+        });
         chat_lifecycle.start();
         // Idle compaction reads the device setting live, on each decision.
         {

@@ -333,3 +333,82 @@ async fn an_undo_applies_only_while_the_state_it_undoes_still_holds() {
     assert!(!core.workspace.chat("chat").unwrap().unwrap().unseen());
     core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_pull_request_settles_its_chat_even_when_snoozed() {
+    let world = World::new();
+    let core = world.assemble();
+    for chat in [
+        "merged", "snoozed", "pinned", "running", "later", "unmerged",
+    ] {
+        idle_chat(&core, chat, TimeDelta::hours(2)).await;
+    }
+    set_lifecycle(
+        &core,
+        "snoozed",
+        LifecycleState::Snoozed {
+            until: in_(TimeDelta::days(1)),
+        },
+    )
+    .await
+    .unwrap();
+    core.workspace
+        .change_sidebar_pin(&SidebarPinChange::Pin {
+            session_id: "pinned".into(),
+            after: None,
+            before: None,
+        })
+        .unwrap();
+    status(&core, "running", SessionStatus::Working);
+    let merged_at = Utc::now() + TimeDelta::seconds(1);
+    core.chat_lifecycle.set_merged_chats(Arc::new(move || {
+        ["merged", "snoozed", "pinned", "running"]
+            .into_iter()
+            .map(|chat| (chat.to_owned(), merged_at))
+            .chain([("later".to_owned(), merged_at - TimeDelta::days(1))])
+            .collect()
+    }));
+
+    let now = merged_at + TimeDelta::seconds(1);
+    core.chat_lifecycle.tick_at(now);
+    assert_eq!(state(&core, "merged"), LifecycleState::Settled);
+    assert_eq!(state(&core, "snoozed"), LifecycleState::Settled);
+    for spared in ["pinned", "running", "unmerged"] {
+        assert_eq!(state(&core, spared), LifecycleState::Active, "{spared}");
+    }
+    assert_eq!(
+        state(&core, "later"),
+        LifecycleState::Active,
+        "activity after the merge keeps the chat"
+    );
+
+    // Bringing a settled chat back is activity after the merge.
+    tokio::time::sleep((merged_at - Utc::now()).to_std().unwrap_or_default()).await;
+    set_lifecycle(&core, "merged", LifecycleState::Active)
+        .await
+        .unwrap();
+    core.chat_lifecycle
+        .tick_at(Utc::now() + TimeDelta::minutes(2));
+    assert_eq!(state(&core, "merged"), LifecycleState::Active);
+
+    let reply = zeron_rpc::memory_client(core.rpc_service())
+        .call(
+            methods::SET_CHAT_LIFECYCLE_SETTINGS,
+            json!({ "settleMergedChats": false }),
+        )
+        .await
+        .expect("SetChatLifecycleSettings");
+    let saved: ChatLifecycleSettings = serde_json::from_value(reply).unwrap();
+    assert!(!saved.settle_merged_chats);
+    core.chat_lifecycle.set_merged_chats(Arc::new(move || {
+        [("unmerged".to_owned(), Utc::now())].into_iter().collect()
+    }));
+    core.chat_lifecycle
+        .tick_at(Utc::now() + TimeDelta::minutes(3));
+    assert_eq!(
+        state(&core, "unmerged"),
+        LifecycleState::Active,
+        "turned off, a merge settles nothing"
+    );
+    core.shutdown().await;
+}

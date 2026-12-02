@@ -2,6 +2,8 @@
 //! activity for a while move to the sidebar's Settled shelf on their own.
 //! Off by default. The setting lives on the engine
 //! (`GetChatLifecycleSettings`), whose timer settles the chats it hosts.
+//! "Settle threads when their PR merges" (on by default) settles a chat once
+//! the pull request it opened merges, even while snoozed.
 //!
 //! The same card holds "Compact idle Claude chats" (on by default): the
 //! engine compacts a large idle Claude chat shortly before its prompt cache
@@ -101,6 +103,17 @@ impl ThreadLifecycleCard {
         );
     }
 
+    fn save_settle_merged(&mut self, on: bool, cx: &mut Context<Self>) {
+        let current = self.settings.ready().copied().unwrap_or_default();
+        self.call(
+            Some(ChatLifecycleSettings {
+                settle_merged_chats: on,
+                ..current
+            }),
+            cx,
+        );
+    }
+
     fn save_compaction(&mut self, on: bool, cx: &mut Context<Self>) {
         let current = self.settings.ready().copied().unwrap_or_default();
         self.call(
@@ -179,6 +192,44 @@ impl Render for ThreadLifecycleCard {
                     .child(div().flex().flex_row().gap(px(6.0)).children(chips)),
             );
         }
+        let settles_merged = ready.is_none_or(|settings| settings.settle_merged_chats);
+        let merged_toggle = widgets::toggle_switch(&theme, settles_merged, "settle-merged-threads")
+            .id("settle-merged-threads-toggle")
+            .flex_none()
+            .role(gpui::Role::Switch)
+            .aria_label("Settle threads when their PR merges")
+            .aria_toggled(if settles_merged {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .when(ready.is_some(), |el| {
+                el.cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_2().border_color(theme.accent))
+                    .on_click(cx.listener(move |card, _, _, cx| {
+                        card.save_settle_merged(!settles_merged, cx)
+                    }))
+            })
+            .when(ready.is_none(), |el| el.opacity(0.5));
+        card = card.child(
+            widgets::card_row(&theme, false)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .child(widgets::row_title(&theme, "Settle threads when their PR merges"))
+                        .child(widgets::meta_line(
+                            &theme,
+                            vec![div()
+                                .child(
+                                    "When a pull request a thread opened merges, move the thread to Settled, even if it is snoozed. Pinned, unread and running threads wait, and a thread you bring back stays.",
+                                )
+                                .into_any_element()],
+                        )),
+                )
+                .child(merged_toggle),
+        );
         let compacts = ready.is_none_or(|settings| settings.compact_idle_chats);
         let compaction_toggle = widgets::toggle_switch(&theme, compacts, "compact-idle-chats")
             .id("compact-idle-chats-toggle")

@@ -21,7 +21,7 @@
 //!   open window's own background refreshes never kept the watch awake.
 //!   Between polls the loop sleeps until the next one is due.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -578,6 +578,8 @@ pub(crate) struct WatchEntry {
     pub failures: u32,
     pub stopped: bool,
     pub next_poll_at: Option<DateTime<Utc>>,
+    /// When a poll first saw the pull request merged.
+    pub merged_at: Option<DateTime<Utc>>,
 }
 
 /// What a poll asks the service to do.
@@ -635,6 +637,9 @@ pub(crate) async fn poll_once(
             WatchEvent::Ended { merged } => {
                 entry.stopped = true;
                 entry.last_event = Some(if *merged { "Merged" } else { "Closed" }.into());
+                if *merged {
+                    entry.merged_at.get_or_insert(now);
+                }
                 continue;
             }
             WatchEvent::ChecksFailed(failed) => {
@@ -978,6 +983,15 @@ impl PrWatchService {
         if let Some(chat) = owner {
             self.register_automatic(&pr.url, &chat.id);
         }
+    }
+
+    /// Chats whose pull request merged, with when the watch saw it.
+    pub fn merged_chats(&self) -> HashMap<String, DateTime<Utc>> {
+        lock(&self.inner.book)
+            .entries
+            .iter()
+            .filter_map(|entry| Some((entry.chat_id.clone()?, entry.merged_at?)))
+            .collect()
     }
 
     pub fn inbox_items(&self) -> Vec<AttentionItem> {
@@ -1442,6 +1456,26 @@ mod tests {
         assert_eq!(woken, MAX_WAKES_PER_HOUR);
         assert_eq!(entry.events.len(), 6);
         assert!(entry.events[5].summary.ends_with("chat not woken (hourly limit)"));
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_remembered_with_when_it_was_first_seen() {
+        let mut snap = snapshot();
+        snap.state = "MERGED".into();
+        let source = FakeSource::new(snap);
+        let mut entry = watched();
+        poll_once(&mut entry, &source, now()).await;
+        assert!(entry.stopped);
+        assert_eq!(entry.merged_at, Some(now()));
+        poll_once(&mut entry, &source, now() + TimeDelta::hours(1)).await;
+        assert_eq!(entry.merged_at, Some(now()), "the first sighting stays");
+
+        let mut closed = snapshot();
+        closed.state = "CLOSED".into();
+        let mut entry = watched();
+        poll_once(&mut entry, &FakeSource::new(closed), now()).await;
+        assert!(entry.stopped);
+        assert_eq!(entry.merged_at, None);
     }
 
     #[tokio::test]

@@ -23,6 +23,16 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
+| 2026-12-02 | Snoozed threads settle when their pull request merges (`ff26e6a632`), with T3's on-by-default "Auto-settle merged threads" | PR #TBD |
+| 2026-12-02 | Type `@` and part of a project name to insert another project's folder path (`d089b47919`) | queued (file mentions are workspace-relative only: needs an absolute-path chip in `proto/src/file_mentions.rs`) |
+| 2026-12-02 | Move a thread to another project and recover a missing workspace folder (`cb1ea9a213`) | queued (MCP `set_chat_project` exists; check the UI and the missing-folder path) |
+| 2026-12-02 | Arrows and text in image annotations (`cd9cda589b`) | skipped (Godspeed has no attached-image drawing yet; the base feature comes first) |
+| 2026-12-02 | Cite text from proposed plans (`2f3b4e0d6b`) | skipped (plan mode is out of scope) |
+| 2026-12-02 | Open projects in Devin Desktop (`b0ba1b7963`) | skipped (minor; editor list) |
+| 2026-12-02 | Retry GitHub HTTPS clones over SSH when HTTPS auth fails (`76c866122b`) | queued (check `project_transfer.rs` clone errors) |
+| 2026-12-02 | Daemons a Codex thread starts end when its app-server exits (`8e77ecedef`); partial commits keep excluded files staged (`a0d15a07fe`); storage cleanup removes worktrees of bare-repo projects (`29fc7fcb29`) | queued (check each against `harness/src/codex`, `git_actions`, `worktree_cleanup`) |
+| 2026-12-02 | Send now on a disabled provider or a queued command says why (`5c5dfbdeec`, `b65250713f`); copying a failed message keeps its images (`80f0f8ade7`) | queued (small composer/queue polish) |
+| 2026-12-02 | ~300 minor fixes: mobile, i18n, ODT/EPUB/TAR/RTF previews, stash, workflow runs, focus return, Markdown footnotes, Windows, Antigravity swarm, perf | skipped (internal/minor) |
 | 2026-11-28 | Snooze a thread indefinitely: a Snooze preset that keeps it snoozed until woken by hand or new activity (`f875d2ab53`) | PR #121 |
 | 2026-11-28 | Warn when a machine is short on memory or disk, or overloaded, per machine and per thread, and tell agents its load through MCP (`70709c4d4d`, `9f887c5a39` shows CPU/memory/disk in thread details) | queued (large: needs a host sampler in the engine, a sidebar warning and an MCP field; Theo's memory-pressure item) |
 | 2026-11-28 | A composer send right after Stop queues instead of failing to steer (`9e385083d6`); Codex and OpenCode recover prompts an early Stop dropped (`1d015a3794`, `cc61cdb1e4`); agent auto-sends steer past an explicit queue (`5fda4f7bff`) | queued (check `DocHost::steer_queued_now` and the Codex stop path) |
