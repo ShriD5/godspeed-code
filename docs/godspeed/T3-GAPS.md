@@ -56,7 +56,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Appearance | Diff color scheme | `settingsSearch.ts` ("Diff colors") | MISSING: diff colors come from the theme | low |
 | Appearance | Separate prompt font | `settingsSearch.ts` ("Prompt font", "Separate fonts") | PARTIAL: UI, code and terminal fonts (`settings/appearance.rs`) | low |
 | Appearance | Time format (relative or absolute, 12 or 24 hour); font smoothing; environment-identification badge | `apps/web/src/timestampFormat.ts`; `settingsSearch.ts` ("Time format", "Font smoothing", "Environment identification") | MISSING | low |
-| Sidebar | Keep threads that have an open PR out of auto-settle | `settingsSearch.ts` ("Keep threads with a PR") | MISSING: merged PRs settle their chat (#TBD), but idle auto-settle doesn't spare open PRs | low |
+| Sidebar | Keep threads that have an open PR out of auto-settle | `settingsSearch.ts` ("Keep threads with a PR") | MISSING: merged PRs settle their chat (#137), but idle auto-settle doesn't spare open PRs | low |
 | Sidebar | Compact idle threads before the prompt cache expires | `packages/contracts/src/settings.ts` (`idleCompaction`); `settingsSearch.ts` ("Compact idle threads") | MISSING (T3-WATCH lists it as queued) | med |
 | Sidebar | Unsent-draft rows in the sidebar, with open and discard | `apps/web/src/components/sidebar/SidebarDraftBlock.tsx` | MISSING: drafts persist per chat but never appear as sidebar rows | low |
 | Agents | Sign in to an agent's MCP server from its auth warning | `669d8941e2` | MISSING: check how MCP auth failures show in Godspeed | med |
@@ -237,7 +237,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
-| Settle a chat when the pull request it opened merges, even while snoozed (Settings → General, on by default; pinned, unread and running chats wait) | #TBD |
+| Settle a chat when the pull request it opened merges, even while snoozed (Settings → General, on by default; pinned, unread and running chats wait) | #137 |
 | Snooze a chat indefinitely: until the user wakes it or new activity does (row menu and bulk bar) | #121 |
 | Cycle terminals from the keyboard (Cmd+Shift+] / [ on macOS, Ctrl+Alt+] / [ elsewhere) while one is focused: the drawer's tabs, or the right pane's terminal tabs; rebindable under Panels | #118 |
 | A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |

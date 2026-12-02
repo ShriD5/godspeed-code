@@ -23,7 +23,7 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
-| 2026-12-02 | Snoozed threads settle when their pull request merges (`ff26e6a632`), with T3's on-by-default "Auto-settle merged threads" | PR #TBD |
+| 2026-12-02 | Snoozed threads settle when their pull request merges (`ff26e6a632`), with T3's on-by-default "Auto-settle merged threads" | PR #137 |
 | 2026-12-02 | Type `@` and part of a project name to insert another project's folder path (`d089b47919`) | queued (file mentions are workspace-relative only: needs an absolute-path chip in `proto/src/file_mentions.rs`) |
 | 2026-12-02 | Move a thread to another project and recover a missing workspace folder (`cb1ea9a213`) | queued (MCP `set_chat_project` exists; check the UI and the missing-folder path) |
 | 2026-12-02 | Arrows and text in image annotations (`cd9cda589b`) | skipped (Godspeed has no attached-image drawing yet; the base feature comes first) |
