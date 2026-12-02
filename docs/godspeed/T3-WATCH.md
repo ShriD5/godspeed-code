@@ -4,7 +4,7 @@ A Godspeed always-on agent ("T3 watch") reviews new T3 Code commits and releases
 (github.com/pingdotgg/t3code), decides which features are worth having in Godspeed, implements the
 best one natively per run, and opens a pull request for review. It never merges.
 
-Reviewed T3 through: pingdotgg/t3code@6a29d58d14 (2026-11-18)
+Reviewed T3 through: pingdotgg/t3code@2c33cbdf02 (2026-11-20)
 
 ## Rules
 
@@ -23,6 +23,16 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
+| 2026-11-20 | Usage limit rows show your pace (ahead, on or under) and a mark for the time left in the window (`669e2ea8e7`) | PR #114 |
+| 2026-11-20 | Agents read, open, update, respond to and merge PRs, read failing CI logs and re-run checks, and land a GitHub stack, through MCP tools (`5d05902ddd`, `f7041fabc8`, `37f8a5325c`) | queued (our MCP server has chat and preview tools only; agents use `gh` directly) |
+| 2026-11-20 | Reference a side chat from its main thread with Add to chat and @ (`bb1a66a3a4`) | queued (check the composer @ picker in `ui/src/composer`) |
+| 2026-11-20 | Archiving a thread also archives its side chats (`ae3c7a68b4`) | queued (check the archive path in `doc_host.rs`; delete already cascades) |
+| 2026-11-20 | A thread that finished while you were away opens at its end (`284d3de3cc`) | queued (check transcript scroll restore on reopen) |
+| 2026-11-20 | Closing a terminal also stops its background jobs (`207fc2c48b`) | queued (check the PTY close kills the whole process group) |
+| 2026-11-20 | Agents on hosts without swap are OOM-killed instead of throttled for hours (`f9e45e4363`) | queued (with the memory-pressure guard idea from Theo's notes; Linux only) |
+| 2026-11-20 | Agents can tell another agent's message from the user's (`b0b2c4f952`) | skipped (MCP `send_message` already attributes the sending chat) |
+| 2026-11-20 | Issues page polish (hover cards, project filter, linked threads, fork upstream issues), preview tunnels and port forwarding between environments, pairing-link DPoP renewal, fx backends (`378584a760`, `cbae97f620`, `420d1b5900`, `dd512d86c5`, `00c6adbdce` and follow-ups) | skipped (Issues page is still queued as a whole; environment links and fx are T3 relay or CLI specific) |
+| 2026-11-20 | ~360 minor fixes: mobile, Cursor/Pi/Hermes/Antigravity/OpenCode/ACP providers, RTF and notebook attachments, SSH, perf in T3's server and client runtime, i18n, themes, release feed, docs | skipped (internal/minor) |
 | 2026-11-18 | Keep the computer awake while agents work, on by default with a setting; released a minute after the last run (`587deab7d3`, `8a6342e761`) | PR #112 |
 | 2026-11-18 | Resume a stopped Claude, Codex, OpenCode or Cursor thread natively, without sending a new user message (`9e19b7f7e1`) | queued (check how our Continue after a stop resumes; with the 2026-11-12 context-handoff row) |
 | 2026-11-18 | Issue tracking: an Issues page for GitHub, GitLab, Azure DevOps, Forgejo and Linear issues, linked to threads, with issue tools for agents (`20501a0221`, `85dcfa61ca`, `adffb3623f`, `0597b9edcd`, `86863beede`, `60f7e5d9b1`) | queued (new T3-GAPS row; large, not a one-run port) |
