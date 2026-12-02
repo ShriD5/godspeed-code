@@ -3,7 +3,7 @@
 Godspeed ports Zeron's commits instead of merging them: the rebrand touches most files, so a raw
 merge conflicts everywhere. Each ported commit carries a trailer `Upstream: zeronsh/zeron@<sha>`.
 
-Synced through: zeronsh/zeron@7ac34e0b3 (2026-11-29)
+Synced through: zeronsh/zeron@2849e8fe8 (2026-12-02)
 
 Deferred, waiting on the owner's call (not ported; revisit before porting anything that builds on them):
 - cc7da5c2 "Zeron Cloud, provider switching, and the phone model picker" (#966): 369 files,
@@ -245,6 +245,14 @@ Deferred, waiting on the owner's call (not ported; revisit before porting anythi
     starts, deferred) and builds on the deferred Antigravity hardening (890c4527e). Its
     new proto field touches every engine/harness test initializer. Port with 890c4527e.
   - Skipped: version bumps (b7b1e2d3, 26000a74), 46f18fe4 (Cloud install script, edge).
+- Deferred 2026-12-02 (7ac34e0b3..2849e8fe8: 5 commits, all non-merge). Nothing ported.
+  - 4e56a1f2c (error capture telemetry + admin.zeron.sh dashboard): crash/error reports
+    posted to Zeron's edge (`edge/src/errors.ts`, D1 migration, admin-web app). The client
+    half lives in `apps/zeron/src/crash.rs`, `crates/client/src/crash.rs` and `crates/cli`
+    logging (no crates/cli in Godspeed). Godspeed would need its own collector endpoint and
+    a privacy decision, so it waits for the owner.
+  - `apps/zgx` only, deferred with zgx: d15a62113, 759e3e266.
+  - Skipped: version bumps f561551c0, 2849e8fe8.
 - Deferred 2026-11-29 (fbb4083a4..7ac34e0b3: 53 commits, 48 non-merge). Nothing ported.
   - ae294f534 (background delegation: durable subagent tasks on any provider or device, a
     parent that waits, Waiting shelf; 105 files outside zgx, new engine `delegation.rs`, mcp
