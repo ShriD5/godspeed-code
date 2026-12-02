@@ -850,6 +850,49 @@ async fn held_policy_keeps_a_steerable_message_visible_until_steer_now() {
     core.shutdown().await;
 }
 
+/// A command steered into a running turn would replace its task, so even a
+/// mid-turn agent gets it next, ahead of ordinary rows, once the turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_now_sends_a_command_next_instead_of_into_the_turn() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+
+    core.doc_host
+        .queue_message(CHAT, "opening", Vec::new())
+        .expect("queue opening");
+    wait_for(
+        || prompts.lock().unwrap().iter().any(|p| p == "opening"),
+        "the first turn to start",
+    )
+    .await;
+    core.doc_host
+        .queue_message(CHAT, "ordinary", Vec::new())
+        .expect("queue ordinary message");
+    let command = core
+        .doc_host
+        .queue_message(CHAT, "/compact", Vec::new())
+        .expect("queue command");
+
+    assert!(
+        core.doc_host
+            .steer_queued_now(CHAT, &command)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(queue_texts(&core), vec!["/compact", "ordinary"]);
+    assert_eq!(*prompts.lock().unwrap(), vec!["opening".to_owned()]);
+
+    let _ = harness.finish.send(());
+    wait_for(
+        || prompts.lock().unwrap().iter().any(|p| p == "/compact"),
+        "the command at the turn end",
+    )
+    .await;
+    assert_eq!(queue_texts(&core), vec!["ordinary"]);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
 /// Send next on a turn-boundary agent: the row jumps ahead of ordinary rows
 /// and goes out the moment the current turn ends, not into the transcript now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1950,6 +1993,77 @@ async fn a_send_during_a_turn_boundary_turn_waits_for_the_turn_end() {
     assert_eq!(
         user_message_id(&core, "sent mid-turn 1").as_deref(),
         Some("m-1")
+    );
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// Two messages sent while the host was away (a Cloud machine asleep): by the
+/// time the second is read, the first has just started a turn. The sender never
+/// saw that turn, so the second waits for it and is a turn of its own, rather
+/// than a steer that cut the first off with an empty reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_issued_before_the_running_turn_started_is_the_next_turn_not_a_steer() {
+    let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
+    core.doc_host
+        .queue_message(CHAT, "opening", Vec::new())
+        .expect("queue opening");
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the opening turn").await;
+    let template = core.sessions.last_request(CHAT).expect("a request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while core.sessions.turn_in_flight(CHAT) {
+        assert!(tokio::time::Instant::now() < deadline, "the opening turn never ended");
+        let _ = harness.finish.send(());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Both sent a minute ago, two seconds apart, while the host was away.
+    let sent = |id: &str, prompt: &str, ago_ms: i64| {
+        let mut request = template.clone();
+        request.prompt = prompt.into();
+        let issued_at = chrono::Utc::now().timestamp_millis() - ago_ms;
+        zeron_doc::SessionCommandEntry {
+            id: format!("cmd-{id}"),
+            payload: SessionCommandPayload::Run {
+                message_id: format!("m-{id}"),
+                request,
+            },
+            issued_by: "phone".into(),
+            issued_at,
+            based_on: None,
+            expires_at: Some(issued_at + 3_600_000),
+            status: zeron_doc::SessionCommandStatus::Pending,
+            resolution: None,
+        }
+    };
+    let doc = core.doc_host.open(CHAT).unwrap();
+    doc.doc()
+        .queue_command(&sent("first", "first, sent while away", 60_000))
+        .unwrap();
+    doc.doc()
+        .queue_command(&sent("second", "second, sent while away", 58_000))
+        .unwrap();
+    core.doc_host.enqueue_wakeup(CHAT).expect("wake the host");
+    wait_for(
+        || queue_texts(&core) == vec!["second, sent while away"],
+        "the second to wait for the first turn",
+    )
+    .await;
+    assert_eq!(
+        *prompts.lock().unwrap(),
+        vec!["opening", "first, sent while away"],
+        "the second was steered into the first turn"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while prompts.lock().unwrap().len() < 3 {
+        assert!(tokio::time::Instant::now() < deadline, "the second never ran");
+        let _ = harness.finish.send(());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *prompts.lock().unwrap(),
+        vec!["opening", "first, sent while away", "second, sent while away"]
     );
     let _ = harness.finish.send(());
     core.shutdown().await;

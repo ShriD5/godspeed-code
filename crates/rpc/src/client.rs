@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{mpsc, oneshot};
 
+use crate::auth::IpcCredential;
 use crate::{ClientFrame, RpcError, ServerFrame};
 
 /// Per-stream queue depth. Bounded: route_frame awaits a full queue, pausing
@@ -364,17 +365,23 @@ fn wire_error(error: String) -> RpcError {
 /// stranger on port 27654 would hang the app at boot rather than degrade it.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Dial a WebSocket RPC server (`ws://127.0.0.1:{ipc_port}`).
-pub async fn connect_ws(url: &str) -> Result<RpcClient, RpcError> {
-    let (ws, _) = tokio::time::timeout(
-        CONNECT_TIMEOUT,
+/// Dial the engine's IPC WebSocket (`ws://127.0.0.1:{ipc_port}`) and
+/// authenticate with `credential` (see [`crate::auth`]). Fails unless the
+/// listener proves it holds the same install's key, so a client never talks
+/// to some other program that grabbed the port first.
+pub async fn connect_ws(url: &str, credential: &IpcCredential) -> Result<RpcClient, RpcError> {
+    let ws = tokio::time::timeout(CONNECT_TIMEOUT, async {
         // Nagle off: terminal keystrokes are tiny frames that must not wait
         // for the previous one's ACK.
-        tokio_tungstenite::connect_async_with_config(url, Some(crate::ws::config()), true),
-    )
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async_with_config(url, Some(crate::ws::config()), true)
+                .await
+                .map_err(|e| RpcError::Transport(e.to_string()))?;
+        authenticate(&mut ws, credential).await?;
+        Ok::<_, RpcError>(ws)
+    })
     .await
-    .map_err(|_| RpcError::Transport(format!("timed out dialing {url}")))?
-    .map_err(|e| RpcError::Transport(e.to_string()))?;
+    .map_err(|_| RpcError::Transport(format!("timed out dialing {url}: {}", crate::auth::NO_CHALLENGE)))??;
     let (out_tx, out_rx) = mpsc::channel::<String>(256);
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
     let url = url.to_owned();
@@ -384,4 +391,41 @@ pub async fn connect_ws(url: &str) -> Result<RpcClient, RpcError> {
         }
     });
     Ok(RpcClient::new(out_tx, in_rx))
+}
+
+/// Client side of the token handshake.
+async fn authenticate<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    credential: &IpcCredential,
+) -> Result<(), RpcError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    async fn next_text<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> Result<String, RpcError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(RpcError::Transport(
+                        "the engine closed the connection during authentication".into(),
+                    ));
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(RpcError::Transport(e.to_string())),
+            }
+        }
+    }
+    let challenge = next_text(ws).await?;
+    let (response, verify) =
+        crate::auth::respond(credential, &challenge).map_err(RpcError::Transport)?;
+    ws.send(Message::Text(response))
+        .await
+        .map_err(|e| RpcError::Transport(e.to_string()))?;
+    let reply = next_text(ws).await?;
+    verify(&reply).map_err(RpcError::Transport)
 }
