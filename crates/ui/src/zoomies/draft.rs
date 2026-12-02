@@ -68,6 +68,7 @@ pub fn assemble_draft(input: &ComposerZoomie<'_>) -> Result<AgentDraft, String> 
         auto_approve,
         access_mode: Some(input.access_mode),
         triggers: vec![schedule.trigger.clone()],
+        webhook_secret: None,
     };
     draft.normalize_access();
     Ok(draft)

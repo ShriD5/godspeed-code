@@ -81,6 +81,12 @@ struct Editor {
     /// new zoomie.
     resolved_access_mode: AccessMode,
     enabled: bool,
+    /// GitHub webhook secret to set (write-only: empty keeps the stored one).
+    webhook_secret: Entity<ComposerInput>,
+    /// The stored zoomie already checks signatures.
+    webhook_signed: bool,
+    /// "Remove secret" was clicked.
+    clear_secret: bool,
     choice_select: widgets::SelectState,
     space_select: widgets::SelectState,
     harness_select: widgets::SelectState,
@@ -383,6 +389,18 @@ impl AgentsPage {
             access_mode: draft.and_then(|d| d.access_mode),
             resolved_access_mode: draft.map(|d| d.access_mode()).unwrap_or_default(),
             enabled: draft.is_none_or(|d| d.enabled),
+            webhook_secret: input(
+                if agent.is_some_and(|a| a.webhook_signed) {
+                    "Secret set. Type a new one to replace it"
+                } else {
+                    "Webhook secret (optional, GitHub X-Hub-Signature-256)"
+                },
+                String::new(),
+                true,
+                cx,
+            ),
+            webhook_signed: agent.is_some_and(|a| a.webhook_signed),
+            clear_secret: false,
             choice_select: widgets::SelectState::default(),
             space_select: widgets::SelectState::default(),
             harness_select: widgets::SelectState::default(),
@@ -439,6 +457,17 @@ impl AgentsPage {
         // `normalize_access` keeps them in step with the mode.
         if let Some(mode) = editor.access_mode {
             draft["accessMode"] = json!(mode);
+        } else if editor.id.is_none() && editor.choice == TriggerChoice::Webhook {
+            // A new webhook zoomie asks first unless a mode is picked (the
+            // engine applies the same default).
+            draft["accessMode"] = json!(AccessMode::Supervised);
+        }
+        // Write-only: nothing typed keeps the stored secret.
+        let secret = text(&editor.webhook_secret, cx);
+        if editor.choice == TriggerChoice::Webhook && !secret.is_empty() {
+            draft["webhookSecret"] = json!(secret);
+        } else if editor.clear_secret {
+            draft["webhookSecret"] = json!("");
         }
         let (method, params) = match &editor.id {
             Some(id) => (methods::UPDATE_AGENT, json!({ "id": id, "draft": draft })),
@@ -514,7 +543,13 @@ impl AgentsPage {
         // Untouched zoomies show the mode their stored draft resolves to
         // (`AutoAcceptEdits` for a new one); an explicit pick or a stored
         // `access_mode` wins.
-        let current_access = editor.access_mode.unwrap_or(editor.resolved_access_mode);
+        let current_access = editor.access_mode.unwrap_or(
+            if editor.id.is_none() && editor.choice == TriggerChoice::Webhook {
+                AccessMode::Supervised
+            } else {
+                editor.resolved_access_mode
+            },
+        );
         let access_ix = AccessMode::ALL
             .iter()
             .position(|m| *m == current_access)
@@ -637,10 +672,44 @@ impl AgentsPage {
                         )),
                     ),
             ),
-            TriggerChoice::Webhook => Some(widgets::page_subtitle(
-                theme,
-                "Saving shows a secret URL. POST JSON to it; {{body.field}} in the instructions is replaced with that field.",
-            )),
+            TriggerChoice::Webhook => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(widgets::page_subtitle(
+                        theme,
+                        "Saving shows a secret URL. POST JSON to it; {{body.field}} in the instructions is replaced with that field. Whoever can reach the URL writes part of the prompt, so webhook zoomies ask before acting by default.",
+                    ))
+                    .child(field(
+                        "Signing secret",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(popover::dialog_field(
+                                editor.webhook_secret.clone().into_any_element(),
+                            )))
+                            .when(editor.webhook_signed && !editor.clear_secret, |row| {
+                                row.child(
+                                    widgets::text_action(
+                                        theme,
+                                        widgets::ActionTone::Quiet,
+                                        "Remove secret",
+                                    )
+                                    .id("agent-clear-secret")
+                                    .on_click(cx.listener(|page, _, _, cx| {
+                                        if let Some(editor) = page.editor.as_mut() {
+                                            editor.clear_secret = true;
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .into_any_element(),
+                    )),
+            ),
             TriggerChoice::Manual => None,
         };
         let title = if editor.id.is_some() {
