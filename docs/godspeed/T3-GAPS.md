@@ -234,6 +234,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 | Feature | Godspeed PR |
 |---|---|
 | Cycle terminals from the keyboard (Cmd+Shift+] / [ on macOS, Ctrl+Alt+] / [ elsewhere) while one is focused: the drawer's tabs, or the right pane's terminal tabs; rebindable under Panels | #118 |
+| A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |
 | A slash command promoted during a turn waits for the turn end instead of steering; its queue row offers Send next | #116 |
 | Copy a previewed file's whole contents from the Files header (unsaved edits included; hidden for truncated, binary and empty reads) | #115 |
 | Usage limit pace: ahead, on or under pace and a time-elapsed mark on each limit bar in the session card | #114 |
