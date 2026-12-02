@@ -132,6 +132,10 @@ These rows say MISSING or PARTIAL but the code has them now: mark unread, settle
 
 | Area | Feature (what the user can do) | T3 evidence | Godspeed status | Value |
 |---|---|---|---|---|
+| Git | The app's own git commands never start Git's auto maintenance, so a failing `gc --auto` can't strand a full-size `tmp_pack_*` after every fetch | `apps/server/src/vcs/VcsProcess.ts` (`serverGitConfigEnv`, `58aa80dcdf`) | MISSING (no `gc.auto`/`maintenance.auto` override on the engine's `git_program()` spawns) | Med |
+| Git | Branch switches are refused while a chat is working in the same shared checkout | `571b8697da` | MISSING (unverified; check the branch picker against a running chat) | Med |
+| Agents | Durable workflows: scripted multi-step runs with signals, store keys and questions, on web and mobile | `e414cfd4be`, `69c1d53826` | MISSING (always-on agents and conductors cover part of it) | Low |
+| Agents | Agents file problems with the app itself upstream when feedback is turned on (Theo's Cmd+K "triage") | `fe9c98c98f` | MISSING | Low |
 | Agents | Agents read, open, update, review and merge PRs, read failing CI logs and re-run checks, and land a stack, through MCP tools | #26751 `5d05902ddd`; #26752 `f7041fabc8`; #38973 `37f8a5325c` | MISSING: Godspeed MCP has chat, device and preview tools; agents fall back to `gh` | med |
 | Agents | Child-thread approvals appear in the parent thread with the child's name and Approve / Decline, answerable without switching threads | `apps/web/src/components/chat/ChildThreadApprovals.tsx`; `packages/client-runtime/src/state/threadRequests.ts` (`createChildThreadApprovalsAtom`) (`70f475f511`) | PARTIAL: the lanes card shows a child's Needs approval status and opens it in the right pane (`ui/src/shell/session_lanes.rs`); no inline card in the parent composer | Med |
 | Agents | MCP Apps: a Claude tool call that returns an MCP App UI resource renders it inline in the thread | `a21d788752` | MISSING (Godspeed renders `show_visual` Luau visuals, not MCP App resources) | Low |
@@ -227,6 +231,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
+| A slash command promoted during a turn waits for the turn end instead of steering; its queue row offers Send next | #116 |
 | Copy a previewed file's whole contents from the Files header (unsaved edits included; hidden for truncated, binary and empty reads) | #115 |
 | Usage limit pace: ahead, on or under pace and a time-elapsed mark on each limit bar in the session card | #114 |
 | Keep the computer awake while agents work (on by default, Settings → General); the hold ends a minute after the last run | #112 |
