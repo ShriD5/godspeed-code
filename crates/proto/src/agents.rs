@@ -72,6 +72,13 @@ pub struct AgentDraft {
     pub access_mode: Option<crate::AccessMode>,
     #[serde(default)]
     pub triggers: Vec<AgentTrigger>,
+    /// Shared secret for GitHub-style `X-Hub-Signature-256` signatures on
+    /// webhook deliveries. Write-only: summaries never carry it (see
+    /// [`AgentSummary::webhook_signed`]). On save, `None` keeps the stored
+    /// secret, an empty string removes it, anything else replaces it. With
+    /// a secret set, unsigned or wrongly signed deliveries are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
 }
 
 impl AgentDraft {
@@ -117,6 +124,10 @@ pub struct AgentSummary {
     /// default; it serves nothing but webhooks, so it is the one to tunnel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
+    /// Deliveries must carry a valid `X-Hub-Signature-256` (a webhook
+    /// secret is set).
+    #[serde(default)]
+    pub webhook_signed: bool,
     /// Set after repeated failures; scheduling stops until re-enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_reason: Option<String>,
