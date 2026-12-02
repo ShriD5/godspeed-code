@@ -76,6 +76,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Chat | Run a code block's command in the terminal | `apps/web/src/components/chat/MarkdownCodeBlock.tsx` ("Run in terminal") | MISSING | med |
 | Chat | Reference a side chat from its main thread with Add to chat and @ | #38323 `bb1a66a3a4` | MISSING (unverified): no Add to chat or @ reference for side chats found; check the composer @ picker | med |
 | Chat | Fork a new thread from any response | `apps/web/src/components/chat/TimelineAssistantRows.tsx` ("Fork from this response") | PARTIAL: side chat forks the conversation through its latest completed reply (`crates/ui/src/shell/side_chats.rs` `fork_chat`); no pick of an earlier response | med |
+| Chat | Continue a thread on another machine: import the conversation into a linked environment and keep working there | `apps/server` `t3_thread_import`, thread menu "Continue on…" (`571203911c`) | MISSING: a chat stays on the device that hosts it; `set_chat_project` only re-homes a chat before its first turn | med |
 | Chat | Response streaming mode: turn or paragraph | `packages/contracts/src/settings.ts` (`ResponseStreamingMode`) | MISSING: live streaming only | low |
 | Chat | GitHub alert blocks and `<details>` collapsibles in replies | `apps/web/src/markdownGithubAlerts.test.tsx`; `apps/web/src/components/chat/MarkdownDetails.tsx` | MISSING: `crates/ui/src/markdown/` has no alert or details rendering | low |
 | Chat | Inline video: play video attachments and video in replies | `apps/web/src/components/media/MediaVideoPlayer.tsx` | MISSING | low |
@@ -235,6 +236,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
+| Deleting a chat deletes its side chats and subagents, nested ones too, stopping any that still run; the confirmation names them | #124 |
 | Snooze a chat indefinitely: until the user wakes it or new activity does (row menu and bulk bar) | #121 |
 | Cycle terminals from the keyboard (Cmd+Shift+] / [ on macOS, Ctrl+Alt+] / [ elsewhere) while one is focused: the drawer's tabs, or the right pane's terminal tabs; rebindable under Panels | #118 |
 | A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |

@@ -1835,9 +1835,12 @@ impl EngineRpc {
                     .map(drop)
             }
             MutateParams::DeleteChat { chat_id, .. } => {
-                self.voice.retire_chat(&chat_id);
-                self.workspace.delete_chat(&chat_id).map_err(failed)?;
-                self.doc_host.purge_chat(&chat_id);
+                let cascade = self.workspace.chat_descendants(&chat_id).map_err(failed)?;
+                for chat_id in std::iter::once(chat_id).chain(cascade) {
+                    self.voice.retire_chat(&chat_id);
+                    self.workspace.delete_chat(&chat_id).map_err(failed)?;
+                    self.doc_host.purge_chat(&chat_id);
+                }
                 Ok(())
             }
             MutateParams::RenameDevice { device_id, name } => self
@@ -3585,6 +3588,17 @@ impl RpcService for EngineRpc {
                 {
                     self.remove_chat_worktree(chat_id, *force).await?;
                 }
+                // Side chats and subagents go with their chat; none keeps running unseen.
+                if let MutateParams::DeleteChat { chat_id, .. } = &p {
+                    let cascade = self
+                        .workspace
+                        .chat_descendants(chat_id)
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                    futures::future::join_all(
+                        cascade.iter().map(|child| self.sessions.interrupt(child)),
+                    )
+                    .await;
+                }
                 self.mutate(p)?;
                 if sidebar_pins {
                     return RpcReply::value(&serde_json::json!({
@@ -5135,6 +5149,51 @@ mod tests {
             let row = core.workspace.chat(chat).unwrap().unwrap();
             assert_eq!(row.parent_chat_id.as_deref(), expected);
         }
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_a_chat_deletes_its_side_chats_and_their_subagents() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        for (chat, parent) in [
+            ("main", None),
+            ("side", Some("main")),
+            ("worker", Some("side")),
+            ("other", None),
+            ("other-side", Some("other")),
+        ] {
+            rpc.handle(
+                methods::MUTATE,
+                serde_json::json!({"op":"createChat", "chatId":chat,
+                    "parentChatId":parent, "deviceId":core.device_id,
+                    "config":{"harness":"codex","sandbox":"workspace-write"}}),
+            )
+            .await
+            .unwrap();
+        }
+        rpc.handle(
+            methods::MUTATE,
+            serde_json::json!({"op":"deleteChat", "chatId":"main"}),
+        )
+        .await
+        .unwrap();
+        let mut left: Vec<String> = core
+            .workspace
+            .read_chats()
+            .unwrap()
+            .into_iter()
+            .map(|chat| chat.id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["other", "other-side"]);
         core.sessions.shutdown().await;
     }
 

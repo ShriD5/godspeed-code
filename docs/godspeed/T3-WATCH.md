@@ -4,7 +4,7 @@ A Godspeed always-on agent ("T3 watch") reviews new T3 Code commits and releases
 (github.com/pingdotgg/t3code), decides which features are worth having in Godspeed, implements the
 best one natively per run, and opens a pull request for review. It never merges.
 
-Reviewed T3 through: pingdotgg/t3code@36f4801cb3 (2026-11-28)
+Reviewed T3 through: pingdotgg/t3code@8766e9d843 (2026-11-30)
 
 ## Rules
 
@@ -23,6 +23,14 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
+| 2026-11-30 | Deleting a thread deletes its side chats and the subagents working for it, nested ones too (`1891b4ecf5`) | PR #124 |
+| 2026-11-30 | Continue a thread on another machine from its menu: the conversation is imported into a linked environment (`36ca39c516`, `3f63afc1f8`, `571203911c`) | queued (large; new T3-GAPS row; Godspeed chats are bound to one device) |
+| 2026-11-30 | Stopped Claude thinking is no longer recorded as completed (`619d18306e`); a cut-off Codex reply and stopped partial plans stop streaming (`1ebd217d0d`, `6525dae995`) | queued (check our Stop path stamps open reasoning/plan entries aborted) |
+| 2026-11-30 | Launched commands die with the server (`b7635d253c`); interrupted worktree setup is retried (`73c1866fc8`) | queued (with terminal-close-kills-jobs 207fc2c48b and PR #117's setup restore) |
+| 2026-11-30 | Keep the first Claude answer above a late-read steer (`c074aca3ca`); Claude wake turns follow a model change (`37a319e8af`) | queued (with 0b02be3d5f) |
+| 2026-11-30 | `pull_request_create` adds labels (`0c0b96545a`) | queued (small; check our PR MCP tool params) |
+| 2026-11-30 | Thread rows stack the icons of earlier providers (`df2cbe3961`); dismiss the overload pill (`531c977e54`); partial Markdown table selection copies every cell (`918ee368a9`) | skipped (no mid-thread provider switching; no overload notice yet, queued as 70709c4d4d; PR #122 copies whole tables) |
+| 2026-11-30 | ~215 minor fixes: Unicode clipping, monograms, TAR/XLSX/RTF previews, forge pagination, mobile, relay, usage charts, search, keybinding editor, CI | skipped (internal/minor) |
 | 2026-11-28 | Snooze a thread indefinitely: a Snooze preset that keeps it snoozed until woken by hand or new activity (`f875d2ab53`) | PR #121 |
 | 2026-11-28 | Warn when a machine is short on memory or disk, or overloaded, per machine and per thread, and tell agents its load through MCP (`70709c4d4d`, `9f887c5a39` shows CPU/memory/disk in thread details) | queued (large: needs a host sampler in the engine, a sidebar warning and an MCP field; Theo's memory-pressure item) |
 | 2026-11-28 | A composer send right after Stop queues instead of failing to steer (`9e385083d6`); Codex and OpenCode recover prompts an early Stop dropped (`1d015a3794`, `cc61cdb1e4`); agent auto-sends steer past an explicit queue (`5fda4f7bff`) | queued (check `DocHost::steer_queued_now` and the Codex stop path) |
