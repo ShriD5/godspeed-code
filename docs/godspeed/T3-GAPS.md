@@ -28,6 +28,8 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 
 | Area | Feature (what the user can do) | T3 evidence | Godspeed status | Value |
 |---|---|---|---|---|
+| Desktop | Warn when a machine is short on memory or disk, or overloaded (sidebar and per thread), and tell agents its load | `apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx`; `apps/server/src/resourceTelemetry/HostResources.ts` | MISSING: no host resource sampling in `crates/engine` | high |
+| Desktop | Copy a chat table as aligned text or PNG; save files from the Files panel and chat links | `a91808a108`, `e18c8fc2e5`, `685b40de12` | MISSING: no table copy in `transcript.rs`, no Save-as in `ui/src/files` | med |
 | Desktop | Process list with resource use; stop or force-kill a process | `apps/web/src/components/settings/ProcessSignalActions.tsx`; `DiagnosticsSettings.tsx` | MISSING: no process view or signal actions in `crates/ui` | med |
 | Desktop | Diagnostics page: logs, connection diagnosis, copy trace ID | `apps/web/src/components/settings/DiagnosticsSettings.tsx` ("Copy trace ID") | MISSING: only the connection health dot (`shell.rs`); no logs view | med |
 | Desktop | Open a prompt link: new thread pre-filled with prompt, repo and model | `apps/web/src/components/CommandPalette.tsx` ("Copy prompt link", "...with repo and model"); `apps/desktop/src/app/DesktopLinuxUrlHandler.ts` | MISSING: `godspeed://open/chat/...` opens existing chats only (`crates/ui/src/links.rs`) | med |
@@ -233,6 +235,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
+| Snooze a chat indefinitely: until the user wakes it or new activity does (row menu and bulk bar) | #121 |
 | Cycle terminals from the keyboard (Cmd+Shift+] / [ on macOS, Ctrl+Alt+] / [ elsewhere) while one is focused: the drawer's tabs, or the right pane's terminal tabs; rebindable under Panels | #118 |
 | A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |
 | A slash command promoted during a turn waits for the turn end instead of steering; its queue row offers Send next | #116 |
