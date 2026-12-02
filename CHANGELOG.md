@@ -4,6 +4,40 @@ All notable changes to Godspeed are listed here. Versions follow [Semantic Versi
 
 ## Unreleased
 
+### Security
+
+This release includes security fixes. Update all your Godspeed installs (desktop app, `godspeed
+headless` daemons and servers) together: an older client can't talk to a newer engine and says so.
+
+- **The local engine port needs a token.** Godspeed now writes a private token to
+  `~/.godspeed/ipc-token` on first start, and the desktop app, the `godspeed` CLI and `godspeed mcp`
+  use it automatically. Other users on the same machine and web pages can no longer talk to the
+  engine, and Godspeed won't talk to a program pretending to be the engine.
+- **Webhooks now have their own address.** Zoomie webhooks are served on a separate port (27655 by
+  default, `GODSPEED_HOOKS_PORT` to change it) that answers webhooks and nothing else, so it's the
+  one to put behind a tunnel. Copy the new URL from Settings → Zoomies. Old webhook URLs keep
+  working for now and stop in a later release.
+- **Webhook zoomies can check GitHub signatures.** Set a signing secret in the zoomie editor and
+  Godspeed refuses deliveries without a valid `X-Hub-Signature-256`.
+- **Webhook data is marked as untrusted.** The agent sees what a webhook sent fenced off as data,
+  with an instruction not to follow anything inside it.
+- **New webhook zoomies ask before acting.** They start in Supervised mode unless you pick another
+  mode. Existing zoomies are unchanged.
+- **Agents stay within their own chat's limits.** An agent's Godspeed tools are now checked by the
+  engine, not only by the tool: chats an agent creates get at most its own access mode, it can't
+  message or answer chats with more access, and it can approve another chat's file edits only inside
+  that chat's folder.
+- **Codex asks before using Godspeed's tools** unless the chat runs in Full access.
+- **Visuals only accept plain script text.**
+- **The approval inbox rates more commands as needing a second look:** git config overrides,
+  environment variables that change which programs run, and search or sort commands with flags that
+  run programs or write files.
+- **Godspeed's data folder and logs are private to your user account.** Existing installs are
+  tightened automatically on the next start.
+- **Security docs match how Godspeed works.** `SECURITY.md` and the privacy page now cover the
+  hosted sync server, the daily ping, how sync relays commands to your Mac, and what the new token
+  does and doesn't protect against.
+
 ### Added
 
 - **Chats with sub-sessions read well on the iPhone.** A conductor's sub-agents, side chats and

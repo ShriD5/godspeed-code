@@ -380,9 +380,11 @@ struct Inner {
     /// Per chat: messages a Stop cancelled while they were still on their
     /// way (see [`SessionsEngine::cancel_sent_messages`]).
     cancelled_sends: Mutex<HashMap<String, std::collections::HashSet<String>>>,
-    /// Loopback IPC port this engine serves, once known (0 = not serving):
-    /// what the injected `godspeed mcp` server dials back into.
-    ipc_port: std::sync::atomic::AtomicU16,
+    /// The loopback IPC endpoint this engine serves, once known: what the
+    /// injected `godspeed mcp` server dials back into.
+    ipc: std::sync::RwLock<Option<IpcEndpoint>>,
+    /// The webhook listener's port, once bound (0 = webhooks on the IPC port).
+    hooks_port: std::sync::atomic::AtomicU16,
     /// The desktop window serving `preview_*` actions, shared with every RPC
     /// service. A run started with no window attached gets no preview tools.
     preview_driver: crate::preview_driver::PreviewDriverHub,
@@ -479,7 +481,8 @@ impl SessionsEngine {
                 device_id,
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 cancelled_sends: Mutex::new(HashMap::new()),
-                ipc_port: std::sync::atomic::AtomicU16::new(0),
+                ipc: std::sync::RwLock::new(None),
+                hooks_port: std::sync::atomic::AtomicU16::new(0),
                 preview_driver: Default::default(),
                 journal,
                 registry,
@@ -507,12 +510,21 @@ impl SessionsEngine {
         self.inner.voice.clone()
     }
 
-    /// Record the loopback IPC port this engine serves. Runs started after
-    /// this carry Godspeed's MCP server (see [`Inner::zeron_mcp`]); until then —
-    /// or with 0 — agents get no Godspeed tools rather than a dead server.
-    pub fn set_ipc_port(&self, port: u16) {
+    /// Record the loopback IPC endpoint this engine serves. Runs started
+    /// after this carry Godspeed's MCP server (see [`Inner::zeron_mcp`]);
+    /// until then agents get no Godspeed tools rather than a dead server.
+    pub fn set_ipc(&self, endpoint: IpcEndpoint) {
+        *self
+            .inner
+            .ipc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint);
+    }
+
+    /// Record the port webhooks are served on (see `serve_ipc_on`).
+    pub fn set_hooks_port(&self, port: u16) {
         self.inner
-            .ipc_port
+            .hooks_port
             .store(port, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -521,11 +533,16 @@ impl SessionsEngine {
         self.inner.preview_driver.clone()
     }
 
-    /// The loopback IPC port recorded by [`Self::set_ipc_port`], if any.
+    /// The loopback IPC port recorded by [`Self::set_ipc`], if any.
     pub fn ipc_port(&self) -> Option<u16> {
+        self.inner.ipc_endpoint().map(|endpoint| endpoint.port)
+    }
+
+    /// The webhook port recorded by [`Self::set_hooks_port`], if any.
+    pub fn hooks_port(&self) -> Option<u16> {
         match self
             .inner
-            .ipc_port
+            .hooks_port
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             0 => None,
@@ -656,10 +673,28 @@ impl SessionsEngine {
     /// question it is still owed an answer to (see [`is_active`]). A persistent
     /// session parked BETWEEN turns is not: it holds a warm child with nothing
     /// outstanding, and takes the next prompt straight through its mailbox.
+    /// When the turn now running started (epoch millis), while one is.
+    pub fn turn_started_ms(&self, chat_id: &str) -> Option<i64> {
+        lock(&self.inner.statuses)
+            .get(chat_id)
+            .filter(|session| is_active(session))
+            .and_then(|session| session.started_at)
+            .map(|started| started.timestamp_millis())
+    }
+
     pub fn turn_in_flight(&self, chat_id: &str) -> bool {
         lock(&self.inner.statuses)
             .get(chat_id)
             .is_some_and(is_active)
+    }
+
+    /// A native command sent during a turn waits for the turn to end: steered
+    /// in, the provider would run it in place of the turn's task.
+    pub fn holds_command_until_turn_end(&self, chat_id: &str, prompt: &str) -> bool {
+        self.turn_in_flight(chat_id)
+            && lock(&self.inner.runs).get(chat_id).is_some_and(|h| {
+                zeron_proto::invocation::native_command(prompt, h.runtime_config.harness_id)
+            })
     }
 
     /// Whether the chat's live runtime reports background work (subagents,
@@ -1468,6 +1503,11 @@ impl SessionsEngine {
     /// under their own ids. Otherwise, or when the stop doesn't settle, it
     /// is an ordinary steer ([`Self::steer_at`]), read at the next step
     /// boundary. Nothing here tears a runtime down.
+    ///
+    /// A message from another chat never stops the turn: Claude Code words
+    /// every interrupt as the person rejecting the tool call and telling the
+    /// agent to stop and wait, so the agent would take the other chat's
+    /// message as an order to stop. It waits for the step boundary instead.
     pub(crate) async fn steer_now(
         &self,
         chat_id: &str,
@@ -1476,7 +1516,11 @@ impl SessionsEngine {
         message_id: Option<String>,
         issued_at: i64,
     ) -> Result<SteerOutcome, EngineError> {
-        if self.steer_stops_tool(chat_id) && self.stop_turn_keeping_runtime(chat_id).await {
+        let from_another_chat = zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
+        if !from_another_chat
+            && self.steer_stops_tool(chat_id)
+            && self.stop_turn_keeping_runtime(chat_id).await
+        {
             let earlier = lock(&self.inner.runs)
                 .get(chat_id)
                 .map(|h| std::mem::take(&mut *lock(&h.redeliver)))
@@ -1931,6 +1975,8 @@ impl SessionsEngine {
                 tracing::warn!(chat = %chat_id, error = %err, "shutdown interrupt failed");
             }
         }
+        // Lines still waiting to be written (`run_journal`'s batching).
+        self.inner.journal.flush_all();
     }
 
     fn is_live(&self, chat_id: &str, run_id: &str) -> bool {
@@ -2246,18 +2292,32 @@ impl Inner {
     /// spend prompt tokens on them every turn. Decided once per process: the
     /// tool list stays fixed for the run, which keeps the prompt cache intact.
     fn zeron_mcp(&self, chat_id: &str) -> Option<zeron_proto::McpServer> {
-        let port = self.ipc_port.load(std::sync::atomic::Ordering::Relaxed);
-        if port == 0 {
-            return None;
-        }
+        let endpoint = self.ipc_endpoint()?;
         let command = std::env::current_exe().ok()?.to_str()?.to_owned();
+        // The run authenticates as its chat, never as the owner: the engine
+        // enforces that chat's access limits on everything it asks for.
+        let capability_file = match endpoint.write_capability(chat_id) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(chat_id, %error, "could not write the run's MCP capability; no Godspeed tools this run");
+                return None;
+            }
+        };
         Some(zeron_mcp_server(
             command,
-            port,
+            endpoint.port,
             chat_id,
             &self.device_id,
             self.preview_driver.attached(),
+            &capability_file,
         ))
+    }
+
+    fn ipc_endpoint(&self) -> Option<IpcEndpoint> {
+        self.ipc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
@@ -2598,7 +2658,7 @@ impl Inner {
         current: Option<&str>,
         provider: ProviderSession<'_>,
     ) -> Option<String> {
-        if native_command(prompt, harness_id)
+        if zeron_proto::invocation::native_command(prompt, harness_id)
             || !self
                 .workspace()
                 .and_then(|ws| ws.chat(chat_id).ok().flatten())
@@ -2659,18 +2719,6 @@ impl Inner {
             )
         })
     }
-}
-
-/// Whether the provider routes this prompt as a native command: its delivered
-/// text leads with `/name` (Codex `command_request`, OpenCode commands, Claude
-/// slash commands). Anything put in front of it would make it model input.
-fn native_command(prompt: &str, harness: HarnessId) -> bool {
-    let delivered = if harness == HarnessId::Codex {
-        zeron_proto::invocation::invocation_prompt(prompt)
-    } else {
-        zeron_proto::invocation::harness_prompt(prompt, harness)
-    };
-    zeron_proto::invocation::leading_command(&delivered).is_some()
 }
 
 /// A turn is in flight: streaming, or parked on a question it is still owed an
@@ -2759,6 +2807,17 @@ fn is_chat_spawn(id: &str, folded: &[MessagePart], doc: &SessionDoc) -> bool {
         matches!(p, MessagePart::Tool { id: part, call, .. }
             if part == id && call.is_subagent_spawn())
     }) || doc.has_subagent_spawn(id)
+}
+
+/// When to commit what just changed: at once, unless a commit went out less than a
+/// window ago, then a window after it. The same at most one per window as waiting a
+/// window every time, without making the first change after a pause wait.
+fn next_commit(last: Option<tokio::time::Instant>) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    match last {
+        Some(at) => (at + std::time::Duration::from_millis(STREAM_COMMIT_MS)).max(now),
+        None => now,
+    }
 }
 
 /// Test-only instrumentation: how often `drive_run`'s coalesced commit branch
@@ -3267,18 +3326,70 @@ fn cursor_unstarted_history(
     ))
 }
 
+/// The engine's local IPC endpoint as agent runs see it.
+#[derive(Debug, Clone)]
+pub struct IpcEndpoint {
+    pub port: u16,
+    pub secret: zeron_rpc::IpcSecret,
+    /// Per-chat capability files (0700): `{data_dir}/ipc-capabilities`.
+    pub capability_dir: std::path::PathBuf,
+}
+
+impl IpcEndpoint {
+    /// The endpoint for `port`, with the install's IPC secret (created on
+    /// first start) from `data_dir`.
+    pub fn open(port: u16, data_dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            port,
+            secret: zeron_rpc::IpcSecret::load_or_create(data_dir)?,
+            capability_dir: data_dir.join("ipc-capabilities"),
+        })
+    }
+
+    /// Write `chat_id`'s capability where its run's MCP server reads it.
+    /// The file name is a digest, so no chat id can name a path.
+    pub fn write_capability(&self, chat_id: &str) -> std::io::Result<std::path::PathBuf> {
+        use sha2::Digest as _;
+        create_private_dir(&self.capability_dir)?;
+        let name = hex_digest(&sha2::Sha256::digest(chat_id.as_bytes())[..16]);
+        let path = self.capability_dir.join(format!("{name}.cap"));
+        self.secret.chat_capability(chat_id).write_file(&path)?;
+        Ok(path)
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// The `godspeed mcp` server entry for a run of `chat_id` (see [`Inner::zeron_mcp`]).
+/// It authenticates with the chat's capability file, not the IPC token.
 fn zeron_mcp_server(
     command: String,
     port: u16,
     chat_id: &str,
     device_id: &str,
     preview_window: bool,
+    capability_file: &std::path::Path,
 ) -> zeron_proto::McpServer {
     let mut env: std::collections::BTreeMap<String, String> = [
         ("GODSPEED_IPC_PORT".to_owned(), port.to_string()),
         ("GODSPEED_CHAT_ID".to_owned(), chat_id.to_owned()),
         ("GODSPEED_DEVICE_ID".to_owned(), device_id.to_owned()),
+        (
+            zeron_rpc::auth::CAPABILITY_FILE_ENV.to_owned(),
+            capability_file.to_string_lossy().into_owned(),
+        ),
     ]
     .into_iter()
     .collect();
@@ -3370,7 +3481,7 @@ async fn drive_run(
     } else if request.resume.is_none()
         && !resume_state.idle
         && !carried_history
-        && !native_command(&request.prompt, harness_id)
+        && !zeron_proto::invocation::native_command(&request.prompt, harness_id)
         && let Some(brief) = doc.carried_context()
     {
         request.prompt = format!("{brief}\n\n{}", request.prompt);
@@ -3379,7 +3490,7 @@ async fn drive_run(
     // its role and the notes. Slash commands are left bare so they still parse.
     if request.resume.is_none()
         && !resume_state.idle
-        && !native_command(&request.prompt, harness_id)
+        && !zeron_proto::invocation::native_command(&request.prompt, harness_id)
         && let Some(workspace) = inner.workspace()
         && let Some(prefix) = crate::conductor::conductor_prompt_prefix(&workspace, &chat_id)
     {
@@ -3529,6 +3640,9 @@ async fn drive_run(
     let mut writer: Option<SegmentWriter<'_>> = None;
     let mut dirty = false;
     let mut flush_at = tokio::time::Instant::now();
+    // Commits are at most one per window, but the first after a quiet spell goes at
+    // once: a turn's first token and a steer's echo don't wait out a window.
+    let mut last_flush: Option<tokio::time::Instant> = None;
     // Set when the engine interrupts the run: the harness gets this long to end its own
     // stream (its token was cancelled); past it, a terminal Done is synthesized.
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
@@ -3903,6 +4017,7 @@ async fn drive_run(
                     FLUSH_TICKS.with(|t| t.set(t.get() + 1));
                     // Coalesced STREAM_COMMIT_MS tick: one doc commit per window
                     // (parent + any dirty subagent docs).
+                    last_flush = Some(tokio::time::Instant::now());
                     if dirty {
                         if let Err(err) = sync_segment(
                             doc_ref, &mut writer, &entry_id, &device_id, segment_started, &folded,
@@ -3914,6 +4029,8 @@ async fn drive_run(
                     for sink in subagents.values_mut() {
                         sink.flush(&device_id);
                     }
+                    // The journal keeps up with the transcript it backs.
+                    inner.journal.flush(&chat_id);
                     continue;
                 }
                 // Turn-quiesce watchdog (see the knob above). Armed only when the
@@ -4123,8 +4240,7 @@ async fn drive_run(
                 zeron_doc::fold_event_into_parts(&mut folded, &event);
                 if !dirty {
                     dirty = true;
-                    flush_at = tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(STREAM_COMMIT_MS);
+                    flush_at = next_commit(last_flush);
                 }
             }
             // Open the sink lazily; an open failure degrades to chip-only.
@@ -4192,8 +4308,7 @@ async fn drive_run(
                 // fire the commit branch on every event instead of once per
                 // STREAM_COMMIT_MS window.
                 if was_clean && !dirty && flush_at <= tokio::time::Instant::now() {
-                    flush_at = tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(STREAM_COMMIT_MS);
+                    flush_at = next_commit(last_flush);
                 }
                 if done {
                     let status = match sub_event.as_ref() {
@@ -4824,8 +4939,7 @@ async fn drive_run(
 
         if !folded.is_empty() && !dirty {
             dirty = true;
-            flush_at =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(STREAM_COMMIT_MS);
+            flush_at = next_commit(last_flush);
         }
     };
 
@@ -4927,15 +5041,35 @@ async fn drive_run(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn the_first_change_after_a_pause_commits_at_once_and_a_stream_stays_paced() {
+        let window = std::time::Duration::from_millis(STREAM_COMMIT_MS);
+        let start = tokio::time::Instant::now();
+        assert_eq!(next_commit(None), start, "a turn's first token");
+        assert_eq!(next_commit(Some(start)), start + window, "just committed: a window on");
+        tokio::time::advance(window * 3).await;
+        assert_eq!(next_commit(Some(start)), tokio::time::Instant::now(), "quiet since");
+        tokio::time::advance(window / 2).await;
+        let recent = tokio::time::Instant::now() - window / 4;
+        assert_eq!(next_commit(Some(recent)), recent + window);
+    }
+
     #[test]
     fn the_mcp_server_leaves_preview_tools_out_without_a_window() {
+        let cap = std::path::Path::new("/data/ipc-capabilities/x.cap");
         let windowed =
-            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", true);
+            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", true, cap);
         assert_eq!(windowed.args, ["mcp"]);
         assert_eq!(windowed.env["GODSPEED_CHAT_ID"], "chat-1");
+        assert_eq!(
+            windowed.env[zeron_rpc::auth::CAPABILITY_FILE_ENV],
+            "/data/ipc-capabilities/x.cap"
+        );
         assert!(!windowed.env.contains_key(zeron_proto::MCP_PREVIEW_ENV));
+        // The run never sees the install's IPC token itself.
+        assert!(windowed.env.keys().all(|k| !k.contains("TOKEN")));
         let headless =
-            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", false);
+            super::zeron_mcp_server("/bin/godspeed".into(), 27654, "chat-1", "dev-1", false, cap);
         assert_eq!(headless.env[zeron_proto::MCP_PREVIEW_ENV], "0");
     }
 

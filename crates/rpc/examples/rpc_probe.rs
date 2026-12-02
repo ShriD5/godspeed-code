@@ -1,10 +1,10 @@
 //! Ad-hoc RPC probe: call or subscribe against a running engine's IPC socket.
 //!
-//! Usage:
-//!   cargo run -p zeron-rpc --example rpc_probe -- ws://127.0.0.1:27801 LocalDevice '{}'
-//!   cargo run -p zeron-rpc --example rpc_probe -- ws://127.0.0.1:27801 WatchSessions '{}' --stream 3
+//! Usage (`GODSPEED_DATA_DIR` names the engine's data dir, for its IPC token):
+//!   GODSPEED_DATA_DIR=/tmp/a cargo run -p zeron-rpc --example rpc_probe -- ws://127.0.0.1:27801 LocalDevice '{}'
+//!   GODSPEED_DATA_DIR=/tmp/a cargo run -p zeron-rpc --example rpc_probe -- ws://127.0.0.1:27801 WatchSessions '{}' --stream 3
 
-use zeron_rpc::connect_ws;
+use zeron_rpc::{IpcCredential, IpcSecret, connect_ws};
 
 #[tokio::main]
 async fn main() {
@@ -14,7 +14,11 @@ async fn main() {
         std::process::exit(2);
     };
     let params: serde_json::Value = serde_json::from_str(params).expect("params json");
-    let client = connect_ws(url).await.expect("connect");
+    let data_dir = std::env::var_os("GODSPEED_DATA_DIR").expect("set GODSPEED_DATA_DIR");
+    let secret = IpcSecret::load(std::path::Path::new(&data_dir)).expect("IPC token");
+    let client = connect_ws(url, &IpcCredential::Owner(secret))
+        .await
+        .expect("connect");
     if rest.first().map(String::as_str) == Some("--stream") {
         let count: usize = rest.get(1).and_then(|n| n.parse().ok()).unwrap_or(1);
         let mut rx = client.subscribe(method, params).await.expect("subscribe");

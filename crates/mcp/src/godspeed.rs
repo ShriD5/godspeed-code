@@ -21,7 +21,10 @@ use zeron_proto::{
     Chat, Conductor, ConductorMembership, ConductorNode, Device, HarnessId, Model, ReasoningLevel,
     Session, SessionStatus, Space, SteeringMode,
 };
-use zeron_rpc::{RpcClient, RpcError, RpcSubscription, connect_ws, methods};
+use zeron_rpc::{
+    ChatCapability, IpcCredential, IpcSecret, RpcClient, RpcError, RpcSubscription, connect_ws,
+    methods,
+};
 
 /// First-item wait for a watch snapshot. Localhost; the engine answers
 /// watch attaches in milliseconds unless it is still assembling stores.
@@ -110,19 +113,44 @@ pub enum TurnOutcome {
     TimedOut,
 }
 
+/// Where `godspeed mcp` gets its IPC credential, read at each (re)connect so
+/// a bridge started before the engine still authenticates once it is up.
+#[derive(Debug, Clone)]
+pub enum CredentialSource {
+    /// An agent run's capability file (injected by the engine).
+    Capability(std::path::PathBuf),
+    /// The install's IPC token in this data dir (a person at a terminal).
+    Owner(std::path::PathBuf),
+}
+
+impl CredentialSource {
+    fn load(&self) -> anyhow::Result<IpcCredential> {
+        match self {
+            Self::Capability(path) => ChatCapability::read_file(path)
+                .map(IpcCredential::Chat)
+                .with_context(|| {
+                    format!("can't read this run's Godspeed capability at {}", path.display())
+                }),
+            Self::Owner(data_dir) => Ok(IpcCredential::Owner(IpcSecret::load(data_dir)?)),
+        }
+    }
+}
+
 pub struct Godspeed {
     url: String,
     origin: Origin,
+    credential: Option<CredentialSource>,
     rpc: Mutex<Option<Arc<RpcClient>>>,
 }
 
 impl Godspeed {
     /// Lazy dialer: nothing connects until the first tool call, so `godspeed
     /// mcp` starts (and answers `initialize`) even before the engine is up.
-    pub fn new(url: String, origin: Origin) -> Self {
+    pub fn new(url: String, origin: Origin, credential: CredentialSource) -> Self {
         Self {
             url,
             origin,
+            credential: Some(credential),
             rpc: Mutex::new(None),
         }
     }
@@ -132,6 +160,7 @@ impl Godspeed {
         Self {
             url: String::new(),
             origin,
+            credential: None,
             rpc: Mutex::new(Some(Arc::new(client))),
         }
     }
@@ -145,10 +174,11 @@ impl Godspeed {
         if let Some(client) = slot.as_ref() {
             return Ok(client.clone());
         }
-        if self.url.is_empty() {
+        let Some(credential) = self.credential.as_ref().filter(|_| !self.url.is_empty()) else {
             bail!("engine connection closed");
-        }
-        let client = connect_ws(&self.url).await.map_err(|e| {
+        };
+        let credential = credential.load()?;
+        let client = connect_ws(&self.url, &credential).await.map_err(|e| {
             anyhow!(
                 "no Godspeed engine listening at {} ({e}) — is Godspeed running?",
                 self.url

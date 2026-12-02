@@ -22,6 +22,15 @@ originating chat in the environment:
 | `ZERON_CHAT_ID`   | The chat whose agent spawned this server.                     |
 | `ZERON_DEVICE_ID` | That chat's host device.                                      |
 
+It also gets `GODSPEED_MCP_CAPABILITY_FILE`: a 0600 file holding a capability
+for that one chat, derived from the install's IPC token. The server
+authenticates to the engine with it (never with the token itself), and the
+engine takes the calling chat from the capability, not from the environment,
+and enforces that chat's limits on everything it asks for (see
+[SECURITY.md](../SECURITY.md)). Without the variable (a person running the
+server from a terminal) it reads `ipc-token` from the data dir and acts as the
+owner.
+
 When `ZERON_CHAT_ID` is set, every `send_message` is prefixed with a
 `[Message from Zeron chat <title> (<id8>) …]` line so the receiving agent and the
 human reading that transcript can tell an agent-to-agent message from a typed

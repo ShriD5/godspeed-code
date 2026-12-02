@@ -314,6 +314,21 @@ pub enum LifecycleState {
     Snoozed { until: DateTime<Utc> },
 }
 
+/// 9999-12-31T23:59:59Z: the latest time every client can still parse.
+const INDEFINITE_SNOOZE_SECS: i64 = 253_402_300_799;
+
+impl LifecycleState {
+    /// A snooze end so far out it never comes: the chat stays snoozed until
+    /// the user wakes it or new activity does.
+    pub fn indefinite_snooze() -> DateTime<Utc> {
+        DateTime::from_timestamp(INDEFINITE_SNOOZE_SECS, 0).expect("in range")
+    }
+
+    pub fn is_indefinite_snooze(until: DateTime<Utc>) -> bool {
+        until.timestamp() >= INDEFINITE_SNOOZE_SECS
+    }
+}
+
 /// A chat's lifecycle on its registry row: one field, so concurrent settle
 /// and snooze writes resolve to one state rather than a hybrid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +475,25 @@ pub struct LimitRecoverySettings {
     /// known; off, the banner asks.
     #[serde(default)]
     pub auto_resume: bool,
+}
+
+/// Device setting (`GetKeepAwakeSettings`): hold off system sleep while runs
+/// on this engine work or wait on input. A closed laptop lid still sleeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepAwakeSettings {
+    #[serde(default = "keep_awake_default")]
+    pub enabled: bool,
+}
+
+fn keep_awake_default() -> bool {
+    true
+}
+
+impl Default for KeepAwakeSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// A choice from the composer's limit banner (`SetChatLimitRecovery`).

@@ -175,6 +175,7 @@ impl Inner {
             auto_approve,
             access_mode: Some(resolved.access),
             triggers: vec![spec.trigger],
+            webhook_secret: None,
         };
         let agent = self
             .deps
