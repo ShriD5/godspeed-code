@@ -36,6 +36,9 @@ libc.workspace = true
 gethostname.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 sha2.workspace = true
+# Webhook signatures (X-Hub-Signature-256).
+hmac.workspace = true
+hex.workspace = true
 reqwest.workspace = true
 ignore.workspace = true
 globset = "0.4"

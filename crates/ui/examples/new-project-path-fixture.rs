@@ -78,12 +78,12 @@ fn main() -> anyhow::Result<()> {
         )
     })?;
     let data = temp.path().join("ui");
-    std::fs::create_dir(&data)?;
+    std::fs::create_dir_all(&data)?;
     let ipc_port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
     let service = Arc::new(BootVolumeOnly(core.rpc_service()));
-    let _ipc = runtime.block_on(zeron_engine::serve_ipc(ipc_port, service))?;
+    let _ipc = runtime.block_on(zeron_engine::serve_ipc(ipc_port, &data, service))?;
     let boot = EngineBootConfig {
         data_dir: data.clone(),
         ipc_port,

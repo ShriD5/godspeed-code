@@ -554,7 +554,13 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
 
     let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Ok(client) = connect_ws(&format!("ws://127.0.0.1:{port}")).await {
+            if let Ok(secret) = zeron_rpc::IpcSecret::load(dir.path())
+                && let Ok(client) = connect_ws(
+                    &format!("ws://127.0.0.1:{port}"),
+                    &zeron_rpc::IpcCredential::Owner(secret),
+                )
+                .await
+            {
                 break client;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -600,7 +606,13 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
 
     let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Ok(client) = connect_ws(&format!("ws://127.0.0.1:{port}")).await {
+            if let Ok(secret) = zeron_rpc::IpcSecret::load(dir.path())
+                && let Ok(client) = connect_ws(
+                    &format!("ws://127.0.0.1:{port}"),
+                    &zeron_rpc::IpcCredential::Owner(secret),
+                )
+                .await
+            {
                 break client;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

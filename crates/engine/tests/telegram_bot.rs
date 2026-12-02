@@ -818,6 +818,7 @@ async fn approvals_show_the_exact_command_and_buttons_answer_through_the_ledger(
             auto_approve: false,
             access_mode: None,
             triggers: vec![],
+            webhook_secret: None,
         })
         .unwrap();
     let run = w.core.agents.run_now(&agent.id).await.unwrap();
@@ -885,6 +886,7 @@ async fn bursts_of_agent_approvals_fold_into_one_digest_answered_in_place() {
                 auto_approve: false,
                 access_mode: None,
                 triggers: vec![],
+                webhook_secret: None,
             })
             .unwrap();
         runs.push(w.core.agents.run_now(&agent.id).await.unwrap());

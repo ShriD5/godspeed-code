@@ -148,6 +148,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
+# Local IPC authentication (crates/rpc/src/auth.rs).
+hmac = "0.12"
+hex = "0.4"
+getrandom = "0.2"
 zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 notify = "7"
 portable-pty = "0.8"

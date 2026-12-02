@@ -902,6 +902,91 @@ async fn a_database_copied_from_another_install_pauses_its_agents() {
     w.core.shutdown().await;
 }
 
+/// `prompt` with its untrusted-data fence tags removed.
+fn unfenced(prompt: &str) -> String {
+    let Some(start) = prompt.find("<untrusted-") else {
+        return prompt.to_string();
+    };
+    let nonce: String = prompt[start + "<untrusted-".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    prompt
+        .replace(&format!("<untrusted-{nonce}>"), "")
+        .replace(&format!("</untrusted-{nonce}>"), "")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_webhooks_need_a_valid_signature() {
+    let w = world();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ipc_dir = tempfile::tempdir().unwrap();
+    let server = zeron_engine::serve_ipc_on(listener, 0, ipc_dir.path(), w.core.rpc_service())
+        .await
+        .unwrap();
+    server.install(&w.core.sessions);
+    let port = server.hooks_port.unwrap();
+
+    let mut signed = draft("Signed", "Look at {{body.n}}", json!([{ "kind": "webhook" }]));
+    signed["webhookSecret"] = json!("It's a Secret to Everybody");
+    signed["accessMode"] = json!("auto-accept-edits");
+    let agent = create(&w.client, signed).await;
+    // The secret never comes back; the summary only says one is set.
+    assert!(agent.webhook_signed);
+    assert_eq!(agent.draft.webhook_secret, None);
+    // An explicitly picked mode is kept.
+    assert_eq!(
+        agent.draft.access_mode,
+        Some(zeron_proto::AccessMode::AutoAcceptEdits)
+    );
+
+    // GitHub's documented example signature for this secret and body.
+    let body = "Hello, World!";
+    let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+    let (status, _) = post(port, &agent.webhook_path, &[], body).await;
+    assert_eq!(status, 401, "unsigned delivery is refused");
+    let (status, _) = post(
+        port,
+        &agent.webhook_path,
+        &[("X-Hub-Signature-256", "sha256=00")],
+        body,
+    )
+    .await;
+    assert_eq!(status, 401, "wrongly signed delivery is refused");
+    assert!(runs_of(&w.core.agents, &agent.id).is_empty());
+    let (status, reply) = post(
+        port,
+        &agent.webhook_path,
+        &[("X-Hub-Signature-256", good), ("X-GitHub-Delivery", "s-1")],
+        body,
+    )
+    .await;
+    assert_eq!(status, 202, "{reply}");
+
+    // Editing without naming a secret keeps it; an empty one removes it.
+    let mut edit = draft("Signed", "Look again", json!([{ "kind": "webhook" }]));
+    edit["accessMode"] = json!("auto-accept-edits");
+    let kept: AgentSummary = serde_json::from_value(
+        w.client
+            .call(methods::UPDATE_AGENT, json!({ "id": agent.id, "draft": edit.clone() }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(kept.webhook_signed);
+    edit["webhookSecret"] = json!("");
+    let cleared: AgentSummary = serde_json::from_value(
+        w.client
+            .call(methods::UPDATE_AGENT, json!({ "id": agent.id, "draft": edit }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!cleared.webhook_signed);
+    server.abort();
+    w.core.shutdown().await;
+}
+
 async fn post(port: u16, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -928,9 +1013,15 @@ async fn post(port: u16, path: &str, headers: &[(&str, &str)], body: &str) -> (u
 async fn webhook_fires_with_templated_payload_and_dedupes_deliveries() {
     let w = world();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(zeron_rpc::serve_ws_listener(listener, w.core.rpc_service()));
-    w.core.sessions.set_ipc_port(port);
+    let ipc_port = listener.local_addr().unwrap().port();
+    let ipc_dir = tempfile::tempdir().unwrap();
+    let server = zeron_engine::serve_ipc_on(listener, 0, ipc_dir.path(), w.core.rpc_service())
+        .await
+        .unwrap();
+    server.install(&w.core.sessions);
+    // Webhooks have their own listener; it is what the URL names.
+    let port = server.hooks_port.expect("webhook listener bound");
+    assert_ne!(port, ipc_port);
 
     let agent = create(
         &w.client,
@@ -957,16 +1048,44 @@ async fn webhook_fires_with_templated_payload_and_dedupes_deliveries() {
     let done = wait_for_run(&w, &run_id, AgentRunStatus::Succeeded).await;
     assert_eq!(done.trigger, zeron_proto::agents::AgentTriggerKind::Webhook);
     let prompt = w.prompts.lock().unwrap().last().cloned().unwrap();
+    // Every value from the request is fenced as untrusted data.
     assert!(
-        prompt.ends_with("## Instructions\nNew issues on acme/app: #42 Crash on save"),
+        prompt.contains("on <untrusted-") && prompt.contains("## Webhook data"),
         "{prompt}"
     );
+    assert!(
+        unfenced(&prompt).ends_with("## Instructions\nNew issues on acme/app: #42 Crash on save"),
+        "{prompt}"
+    );
+    // A new webhook zoomie asks before acting unless a mode was picked.
+    assert_eq!(agent.draft.access_mode, Some(zeron_proto::AccessMode::Supervised));
+
+    // The webhook listener serves no RPC: a WebSocket dial is refused even
+    // with the right token.
+    let token = zeron_rpc::IpcSecret::load(ipc_dir.path()).unwrap();
+    assert!(
+        zeron_rpc::connect_ws(
+            &format!("ws://127.0.0.1:{port}"),
+            &zeron_rpc::IpcCredential::Owner(token.clone()),
+        )
+        .await
+        .is_err()
+    );
+    // But nothing else on the IPC port answers without the token.
+    assert_eq!(post(ipc_port, "/other", &[], "{}").await.0, 401);
 
     // A redelivery of the same delivery id is the same run.
     let (status, reply) = post(port, &agent.webhook_path, &headers, body).await;
     assert_eq!(status, 202);
     assert_eq!(reply["runId"], run_id.as_str());
     assert_eq!(runs_of(&w.core.agents, &agent.id).len(), 1);
+
+    // URLs from before the split still reach the agent on the IPC port.
+    let legacy_headers = [("X-GitHub-Event", "issues"), ("X-GitHub-Delivery", "d-legacy")];
+    let (status, reply) = post(ipc_port, &agent.webhook_path, &legacy_headers, body).await;
+    assert_eq!(status, 202, "{reply}");
+    let legacy_run = reply["runId"].as_str().unwrap().to_string();
+    wait_for_run(&w, &legacy_run, AgentRunStatus::Succeeded).await;
 
     // Wrong token and wrong method are refused; rotation kills the old URL.
     let wrong = format!("/hooks/agents/{}/nope", agent.id);
@@ -994,7 +1113,7 @@ async fn webhook_fires_with_templated_payload_and_dedupes_deliveries() {
         .unwrap();
     let first = watch.recv().await.unwrap();
     assert_eq!(first["agents"][0]["id"], agent.id.as_str());
-    assert_eq!(first["unreadRuns"], 1);
+    assert_eq!(first["unreadRuns"], 2);
     w.core.shutdown().await;
 }
 
