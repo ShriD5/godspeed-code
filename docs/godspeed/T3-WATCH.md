@@ -4,7 +4,7 @@ A Godspeed always-on agent ("T3 watch") reviews new T3 Code commits and releases
 (github.com/pingdotgg/t3code), decides which features are worth having in Godspeed, implements the
 best one natively per run, and opens a pull request for review. It never merges.
 
-Reviewed T3 through: pingdotgg/t3code@36f4801cb3 (2026-11-28)
+Reviewed T3 through: pingdotgg/t3code@d46deae471 (2026-11-29)
 
 ## Rules
 
@@ -23,6 +23,17 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
+| 2026-11-29 | Copy a chat table as Markdown, CSV or space-aligned text for chat apps (`a91808a108`; CJK and symbol widths `342166cdb9`, `01978dce19`) | PR #122 |
+| 2026-11-29 | MCP servers and skills chosen per thread with settings defaults; agents add or switch an MCP server for one project and name env vars instead of writing keys (`5f6bbfe579`, `87e1ca752b`, `610aacf91c`) | queued (large; Godspeed's MCP set is global per harness) |
+| 2026-11-29 | Customizable sidebar thread rows (`3952ee33ec`) | queued (choose which badges a sidebar row shows; check `shell/spaces.rs` row layout) |
+| 2026-11-29 | Machine load warnings can be hidden, never list a busy process as 0 cores, stop while CPUs idle, ignore jobs outside T3 at their own memory limit (`0319f32a2c`, `eec21fa225`, `51386fc226`, `517cbe5555`) | queued (with the host pressure warnings, `70709c4d4d`) |
+| 2026-11-29 | Antigravity turns end when a subagent goes idle without send_message (`1068d8a6c6`); Cursor recovers on its own after a network outage (`802944c967`) | queued (check `acp/` idle handling and the Cursor reconnect path) |
+| 2026-11-29 | No completion alert before delegated work resumes; remote delegated subagents don't notify (`c1ae0e9401`, `49c42d9467`) | queued (check `delegation_notifications` against a parent that resumes) |
+| 2026-11-29 | Refuse worktrees from ancestor repositories (`b0459492bd`); threads launched without a branch record the checkout's (`919b316eb3`) | queued (check `Repos` worktree creation from a nested folder) |
+| 2026-11-29 | Steer the next queued message from an empty composer (`352d7546f4`); no Send now into a stopping turn (`9789e3a85f`); a send right after Stop queues (`9e385083d6`, queued 2026-11-28) | skipped (Mod+Enter on an empty composer already activates the latest queued row, and a send during a live run always queues) |
+| 2026-11-29 | Hung `gh auth token` no longer stalls MCP connect (`f28b71d95a`); login-shell PATH keeps entries containing marker text (`97e6f38fdb`) | skipped (Godspeed's MCP connect doesn't call gh; our env markers sit on their own lines) |
+| 2026-11-29 | GitLab CI jobs, Forgejo auto-merge (`1195af4b0d`, `35a76344eb`) | skipped (Godspeed has no GitLab or Forgejo host) |
+| 2026-11-29 | ~260 minor fixes: document and spreadsheet previews, Cmd+A scoping, work-log highlighting, mobile, CLI, i18n, Unicode truncation, workflow store | skipped (internal/minor) |
 | 2026-11-28 | Snooze a thread indefinitely: a Snooze preset that keeps it snoozed until woken by hand or new activity (`f875d2ab53`) | PR #121 |
 | 2026-11-28 | Warn when a machine is short on memory or disk, or overloaded, per machine and per thread, and tell agents its load through MCP (`70709c4d4d`, `9f887c5a39` shows CPU/memory/disk in thread details) | queued (large: needs a host sampler in the engine, a sidebar warning and an MCP field; Theo's memory-pressure item) |
 | 2026-11-28 | A composer send right after Stop queues instead of failing to steer (`9e385083d6`); Codex and OpenCode recover prompts an early Stop dropped (`1d015a3794`, `cc61cdb1e4`); agent auto-sends steer past an explicit queue (`5fda4f7bff`) | queued (check `DocHost::steer_queued_now` and the Codex stop path) |

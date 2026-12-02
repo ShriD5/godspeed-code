@@ -24,6 +24,7 @@ pub(crate) mod math;
 pub use zeron_markdown::{mend, parser};
 pub mod render;
 pub mod selection;
+pub mod table_copy;
 pub mod veil;
 
 pub use parser::{
