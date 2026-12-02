@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 const FRAGMENT_BYTES: usize = 1 << 20;
 
 /// Largest message (and, from older peers that don't fragment, frame) we
-/// accept. Local IPC behind the bearer token: the cap only stops runaways.
+/// accept. Only authenticated peers get here (`auth`): the cap only stops runaways.
 const MAX_MESSAGE_BYTES: usize = 512 << 20;
 
 pub(crate) fn config() -> WebSocketConfig {

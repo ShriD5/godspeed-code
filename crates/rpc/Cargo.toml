@@ -18,9 +18,14 @@ thiserror.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 zeron-doc.workspace = true
+tempfile.workspace = true
 
 # Deterministic stalled-transport deadlines.
 tokio = { workspace = true, features = ["test-util"] }

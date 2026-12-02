@@ -184,6 +184,23 @@ fn new_token() -> String {
     )
 }
 
+/// GitHub's webhook signature: `sha256=` and the hex HMAC-SHA256 of the raw
+/// body under the shared secret, compared in constant time.
+fn signature_matches(secret: &str, body: &[u8], header: Option<&str>) -> bool {
+    use hmac::Mac as _;
+    let Some(hex_mac) = header.and_then(|h| h.trim().strip_prefix("sha256=")) else {
+        return false;
+    };
+    let Ok(presented) = hex::decode(hex_mac.trim()) else {
+        return false;
+    };
+    let Ok(mut mac) = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    mac.verify_slice(&presented).is_ok()
+}
+
 /// Compare secrets without an early exit on the first differing byte.
 fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len()
@@ -349,8 +366,19 @@ impl Agents {
         })
     }
 
-    pub fn create(&self, draft: AgentDraft) -> Result<AgentSummary, EngineError> {
+    pub fn create(&self, mut draft: AgentDraft) -> Result<AgentSummary, EngineError> {
         let inner = &self.inner;
+        // Anyone who can reach a webhook URL writes part of the prompt, so a
+        // new webhook zoomie asks before acting unless a mode is picked.
+        if draft.access_mode.is_none()
+            && draft
+                .triggers
+                .iter()
+                .any(|t| matches!(t, AgentTrigger::Webhook))
+        {
+            draft.access_mode = Some(zeron_proto::AccessMode::Supervised);
+        }
+        draft.webhook_secret = draft.webhook_secret.filter(|s| !s.trim().is_empty());
         let (draft, workspace_path) = inner.validate(draft)?;
         let now = inner.clock.now();
         let agent = StoredAgent {
@@ -373,7 +401,13 @@ impl Agents {
     pub fn update(&self, id: &str, draft: AgentDraft) -> Result<AgentSummary, EngineError> {
         let inner = &self.inner;
         let mut agent = inner.agent(id)?;
-        let (draft, workspace_path) = inner.validate(draft)?;
+        let (mut draft, workspace_path) = inner.validate(draft)?;
+        // The secret is write-only: an edit that doesn't name one keeps it.
+        draft.webhook_secret = match draft.webhook_secret.take() {
+            None => agent.draft.webhook_secret.clone(),
+            Some(secret) if secret.trim().is_empty() => None,
+            Some(secret) => Some(secret),
+        };
         let re_enabled = draft.enabled && !agent.draft.enabled;
         agent.draft = draft;
         agent.workspace_path = workspace_path;
@@ -503,7 +537,8 @@ impl Agents {
         self.inner.tick(now).await
     }
 
-    /// `POST /hooks/agents/{id}/{token}` on the IPC port. Unknown agents and
+    /// `POST /hooks/agents/{id}/{token}` on the webhook port (or, for URLs
+    /// from before it existed, the IPC port). Unknown agents and
     /// wrong tokens both answer 404 so the endpoint doesn't confirm ids.
     pub async fn handle_webhook(&self, request: HttpRequest) -> HttpResponse {
         let inner = &self.inner;
@@ -526,6 +561,18 @@ impl Agents {
         };
         if request.method != "POST" {
             return HttpResponse::json(405, &serde_json::json!({ "error": "use POST" }));
+        }
+        if let Some(secret) = &agent.draft.webhook_secret
+            && !signature_matches(
+                secret,
+                &request.body,
+                request.header("x-hub-signature-256"),
+            )
+        {
+            return HttpResponse::json(
+                401,
+                &serde_json::json!({ "error": "missing or wrong X-Hub-Signature-256" }),
+            );
         }
         let conflict =
             |message: String| HttpResponse::json(409, &serde_json::json!({ "error": message }));
@@ -732,12 +779,19 @@ impl Inner {
         let webhook_path = format!("/hooks/agents/{}/{}", agent.id, agent.webhook_token);
         Ok(AgentSummary {
             id: agent.id.clone(),
-            draft: agent.draft.clone(),
+            draft: AgentDraft {
+                webhook_secret: None,
+                ..agent.draft.clone()
+            },
+            webhook_signed: agent.draft.webhook_secret.is_some(),
             workspace_path: agent.workspace_path.clone(),
             memory_path: self.memory_path(&agent.id).to_string_lossy().into_owned(),
+            // The webhook listener serves nothing but `/hooks/*`, so it is
+            // the address to tunnel; the IPC port only when it isn't bound.
             webhook_url: self
                 .sessions
-                .ipc_port()
+                .hooks_port()
+                .or_else(|| self.sessions.ipc_port())
                 .map(|port| format!("http://127.0.0.1:{port}{webhook_path}")),
             webhook_path,
             paused_reason: agent.paused_reason.clone(),
@@ -1010,6 +1064,7 @@ impl Inner {
             instructions: &agent.draft.instructions,
             webhook: fire.webhook.as_ref(),
             changed_paths: &fire.changed_paths,
+            fence_nonce: &prompt::new_fence_nonce(),
         });
         // The agent's access mode, with its memory directory writable under
         // the sandboxed modes for drivers that take extra roots.
@@ -1489,6 +1544,20 @@ mod tests {
         assert_eq!(trigger_key(&a), trigger_key(&a.clone()));
         assert_ne!(trigger_key(&a), trigger_key(&b));
         assert_eq!(trigger_key(&a).len(), 16);
+    }
+
+    /// GitHub's documented example: secret "It's a Secret to Everybody",
+    /// payload "Hello, World!".
+    #[test]
+    fn github_signatures_verify() {
+        let secret = "It's a Secret to Everybody";
+        let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        assert!(signature_matches(secret, b"Hello, World!", Some(good)));
+        assert!(!signature_matches(secret, b"Hello, World?", Some(good)));
+        assert!(!signature_matches("other", b"Hello, World!", Some(good)));
+        assert!(!signature_matches(secret, b"Hello, World!", None));
+        assert!(!signature_matches(secret, b"Hello, World!", Some("sha1=abc")));
+        assert!(!signature_matches(secret, b"Hello, World!", Some("sha256=zz")));
     }
 
     #[test]
