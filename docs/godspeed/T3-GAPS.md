@@ -57,6 +57,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Sidebar | Auto-settle a thread when its PR merges; keep threads that have an open PR | `settingsSearch.ts` ("Auto-settle merged threads", "Keep threads with a PR"); `packages/contracts/src/settings.ts` (`sidebarAutoSettleOnMerge`) | PARTIAL: auto-settle after 1 day, 3 days or 1 week idle only (`crates/ui/src/settings/thread_lifecycle.rs`); no merged-PR trigger, no keep-PR rule | med |
 | Sidebar | Compact idle threads before the prompt cache expires | `packages/contracts/src/settings.ts` (`idleCompaction`); `settingsSearch.ts` ("Compact idle threads") | MISSING (T3-WATCH lists it as queued) | med |
 | Sidebar | Unsent-draft rows in the sidebar, with open and discard | `apps/web/src/components/sidebar/SidebarDraftBlock.tsx` | MISSING: drafts persist per chat but never appear as sidebar rows | low |
+| Agents | Sign in to an agent's MCP server from its auth warning | `669d8941e2` | MISSING: check how MCP auth failures show in Godspeed | med |
 | Sidebar | Copy a thread's branch name or relative path (Copy submenu) | `apps/web/src/components/Sidebar.tsx` ("Branch copied", "Path copied") | PARTIAL: Copy submenu has Path, Godspeed link, harness link, harness session ID (`shell.rs` `render_chat_copy_submenu`); no branch, no relative path | low |
 | Composer | Suggested next prompt after a Claude or Codex turn (Labs) | `b24959d579` | MISSING | low |
 | Composer | Send in background, or send and open a new thread | `packages/shared/src/keybindings.ts` (`composer.sendBackground`, `composer.sendAndNewThread`) | MISSING | low |
@@ -71,6 +72,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Composer | Show skills in the slash menu (toggle) | `settingsSearch.ts` ("Show skills in slash menu") | MISSING as a setting | low |
 | Chat | Add a pull request's review comments to the composer as context | `apps/web/src/components/chat/` (`f08d8dd0a5`) | MISSING: PR threads are answered from the PR pane only | low |
 | Chat | Run a code block's command in the terminal | `apps/web/src/components/chat/MarkdownCodeBlock.tsx` ("Run in terminal") | MISSING | med |
+| Chat | Reference a side chat from its main thread with Add to chat and @ | #38323 `bb1a66a3a4` | MISSING (unverified): no Add to chat or @ reference for side chats found; check the composer @ picker | med |
 | Chat | Fork a new thread from any response | `apps/web/src/components/chat/TimelineAssistantRows.tsx` ("Fork from this response") | PARTIAL: side chat forks the conversation through its latest completed reply (`crates/ui/src/shell/side_chats.rs` `fork_chat`); no pick of an earlier response | med |
 | Chat | Response streaming mode: turn or paragraph | `packages/contracts/src/settings.ts` (`ResponseStreamingMode`) | MISSING: live streaming only | low |
 | Chat | GitHub alert blocks and `<details>` collapsibles in replies | `apps/web/src/markdownGithubAlerts.test.tsx`; `apps/web/src/components/chat/MarkdownDetails.tsx` | MISSING: `crates/ui/src/markdown/` has no alert or details rendering | low |
@@ -119,7 +121,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 
 - Decided out in `docs/godspeed/T3-WATCH.md`: plan mode, rewind and edit-from-here, checkpoints, account fallback, mid-thread provider switching, T3 Connect, guest share, mobile compatibility, SnapShots, browser cookie import, usage and cost page, Telegram.
 - Skipped in the T3-WATCH ledger: PDF, SVG, audio and office previews, T3's settings-as-modal design, Mermaid (Godspeed already renders it).
-- No T3 counterpart, so not gaps: menu-bar tray item, launch at login, keep the Mac awake. T3 has no tray, login item or keep-awake code.
+- No T3 counterpart, so not gaps: menu-bar tray item, launch at login. T3 has no tray or login item.
 - Already present (no row): element picker and annotation chips (`crates/ui/src/browser/annotate.js`), cite selection (`transcript.rs` `render_cite_button`), mark unread (`shell.rs` `CHAT_MENU_ROW_UNREAD`), settle with an undo toast (`shell/thread_lifecycle.rs` `remember_lifecycle_undo`), custom snooze time (`SnoozeCustom`), working duration and diff stats on sidebar rows (`shell/spaces.rs`), composer list continuation and renumbering (`composer_markdown.rs`, `composer.rs` `newline_edit`), copy message, find in thread, sidebar pin drag.
 
 ## Stale rows in docs/godspeed/PARITY-T3.md
@@ -130,8 +132,12 @@ These rows say MISSING or PARTIAL but the code has them now: mark unread, settle
 
 | Area | Feature (what the user can do) | T3 evidence | Godspeed status | Value |
 |---|---|---|---|---|
+| Agents | Agents read, open, update, review and merge PRs, read failing CI logs and re-run checks, and land a stack, through MCP tools | #26751 `5d05902ddd`; #26752 `f7041fabc8`; #38973 `37f8a5325c` | MISSING: Godspeed MCP has chat, device and preview tools; agents fall back to `gh` | med |
 | Agents | Child-thread approvals appear in the parent thread with the child's name and Approve / Decline, answerable without switching threads | `apps/web/src/components/chat/ChildThreadApprovals.tsx`; `packages/client-runtime/src/state/threadRequests.ts` (`createChildThreadApprovalsAtom`) (`70f475f511`) | PARTIAL: the lanes card shows a child's Needs approval status and opens it in the right pane (`ui/src/shell/session_lanes.rs`); no inline card in the parent composer | Med |
 | Agents | MCP Apps: a Claude tool call that returns an MCP App UI resource renders it inline in the thread | `a21d788752` | MISSING (Godspeed renders `show_visual` Luau visuals, not MCP App resources) | Low |
+| Projects | Drop folders on the sidebar to add them as projects; add-project folder search matches fuzzy subsequences | `apps/web` (`f419698aea`, `752bdaeb70`) | MISSING: the window drop zone attaches files to the composer (`shell/chat_dropzone.rs`) | low |
+| Worktrees | Name sparse-checkout patterns for new worktrees in the project config | `t3.json` (`4f781196e1`) | MISSING: worktrees check out the whole tree (`engine/src/repos.rs`) | low |
+| Issues | Issues page for GitHub, GitLab, Azure DevOps, Forgejo and Linear: filter, sort, link an issue to a thread, issue tools for agents | `apps/server` issues core (`20501a0221`, `0597b9edcd`, `86863beede`, `60f7e5d9b1`) | MISSING: Godspeed reads PRs only (`source_control.rs`) | med |
 | Projects | Clone repositories into ghq-style `<host>/<owner>/<repo>` folders (setting) | `packages/shared/src/cloneUrl.ts` (`707dcdaa16`) | MISSING (`project_transfer.rs` clones into a flat folder) | Low |
 | Chat | Divider in the thread when the model or effort changes between messages ("Opus 5.5 high → Sonnet 5.5") | `apps/server/src/orchestration-v2/modelSwitch.ts`; `apps/web/src/components/chat/V2LifecycleRow.tsx` (`ModelSwitchRow`) | MISSING: only the chat's current config is kept (`proto/src/entities.rs` `ChatConfig`) | med |
 | Settings | Managed policy: an organization-wide file that pins T3 settings | T3 `d897d3f3f0` | MISSING: no policy layer | med |
@@ -222,6 +228,9 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 | Feature | Godspeed PR |
 |---|---|
 | A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |
+| Copy a previewed file's whole contents from the Files header (unsaved edits included; hidden for truncated, binary and empty reads) | #115 |
+| Usage limit pace: ahead, on or under pace and a time-elapsed mark on each limit bar in the session card | #114 |
+| Keep the computer awake while agents work (on by default, Settings → General); the hold ends a minute after the last run | #112 |
 | Regenerate a chat's title from its whole conversation (chat menu and command palette) | #106 |
 | Markdown file previews hide a leading YAML frontmatter block (SKILL.md, agent files) instead of showing it as a rule and a heading; task toggles and line comments keep their offsets | #105 |
 | Claude approval, question and MCP form cards close when Claude withdraws the request (a PermissionRequest hook answered it), and the request gets no stale answer | #101 |

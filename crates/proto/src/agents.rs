@@ -72,6 +72,13 @@ pub struct AgentDraft {
     pub access_mode: Option<crate::AccessMode>,
     #[serde(default)]
     pub triggers: Vec<AgentTrigger>,
+    /// Shared secret for GitHub-style `X-Hub-Signature-256` signatures on
+    /// webhook deliveries. Write-only: summaries never carry it (see
+    /// [`AgentSummary::webhook_signed`]). On save, `None` keeps the stored
+    /// secret, an empty string removes it, anything else replaces it. With
+    /// a secret set, unsigned or wrongly signed deliveries are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
 }
 
 impl AgentDraft {
@@ -111,11 +118,16 @@ pub struct AgentSummary {
     pub workspace_path: String,
     /// `{data_dir}/agents/{id}/MEMORY.md` on the hosting device.
     pub memory_path: String,
-    /// Path + secret token on the engine's local IPC port; `POST` to fire.
+    /// Path + secret token; `POST` to fire.
     pub webhook_path: String,
-    /// `webhook_path` on `127.0.0.1` when this engine serves IPC.
+    /// `webhook_path` on `127.0.0.1` at the engine's webhook port (27655 by
+    /// default; it serves nothing but webhooks, so it is the one to tunnel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
+    /// Deliveries must carry a valid `X-Hub-Signature-256` (a webhook
+    /// secret is set).
+    #[serde(default)]
+    pub webhook_signed: bool,
     /// Set after repeated failures; scheduling stops until re-enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_reason: Option<String>,

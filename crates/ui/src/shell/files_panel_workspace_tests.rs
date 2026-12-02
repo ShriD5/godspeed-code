@@ -145,7 +145,11 @@ fn files_panel_workspace_navigation_and_external_updates() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let _ipc = runtime
-        .block_on(zeron_engine::serve_ipc(port, core.rpc_service()))
+        .block_on(zeron_engine::serve_ipc(
+            port,
+            &directory.path().join("ui"),
+            core.rpc_service(),
+        ))
         .unwrap();
     let output = std::env::var_os("GODSPEED_FILES_CAPTURES").map(PathBuf::from);
     let application = if output.is_some() {

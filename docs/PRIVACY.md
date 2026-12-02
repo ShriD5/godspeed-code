@@ -1,6 +1,6 @@
 # Privacy
 
-Last updated: 30 October 2026.
+Last updated: 1 December 2026.
 
 Godspeed Code is a free, open-source app for running coding agents: the Mac (and Linux) app, and an
 iPhone companion that follows the Mac's chats. It is made by Shrithan and Devakumar. This page
@@ -88,14 +88,15 @@ notice at startup.
 ### Other connections
 
 Separately from this ping, Godspeed checks GitHub Releases for updates (Settings → General →
-Updates turns that off), talks to the agents' own providers when you run them, and connects to the
-sync edge only if you turn on sync (next section).
+Updates turns that off) and talks to the agents' own providers when you run them. The ping is the
+only thing the desktop app sends to our server unless you turn on sync (next section).
 
 ## Cloud sync and the iPhone app
 
-Sync is off by default: without it, chats stay on your Mac and no account exists. It is
-invite-only on our hosted server. If you turn it on (**Enable sync** in the Mac app's account
-menu) or sign in on the iPhone app, this is what happens.
+Sync is off by default: without it, chats stay on your Mac and no account exists. When you turn
+it on, it runs through our hosted server, `godspeed-edge.shrid5.workers.dev` (invite-only), unless
+you run your own. If you turn it on (**Enable sync** in the Mac app's account menu) or sign in on
+the iPhone app, this is what happens.
 
 ### What is stored, and where
 
@@ -110,10 +111,19 @@ Data travels over TLS (HTTPS and secure WebSockets) and Cloudflare encrypts it a
 end-to-end encrypted: the server can read synced chats, and only the maintainers can access it, to
 run and fix the service. Chats you sync stay until you delete them or your account.
 
+### The server relays commands to your Mac
+
+With sync on, the server doesn't only store chats: it carries your other devices' requests to your
+Mac, and your Mac acts on them. That is how the iPhone starts and steers agents, answers approvals
+and opens terminals on your Mac. These requests are not yet signed end to end, so whoever controls
+your account or the server (including us, as its operators) could send your Mac commands while sync
+is on. Turn sync off, or run your own server, if that isn't acceptable. See
+[SECURITY.md](../SECURITY.md) for details.
+
 ### On the iPhone
 
 - **The app is a remote.** Agents run on your Mac (or your own server); the phone shows their chats
-  and sends your messages and approvals to them through the sync server.
+  and sends your messages, approvals and other commands to them through the sync server.
 - **Microphone and speech recognition** (only when you use them): dictation turns speech into
   text with Apple's speech recognition. A Codex voice call you start connects the phone's audio to
   OpenAI's realtime voice service; your Mac sets the call up with the ChatGPT account signed in to
@@ -128,7 +138,8 @@ run and fix the service. Chats you sync stay until you delete them or your accou
 
 ### Deleting your data
 
-Signing out on the iPhone deletes its local copy. To delete your account and everything
+Signing out on the iPhone deletes its local copy. Deleting a chat or turning sync off in the app
+doesn't yet erase what was already synced from our server. To delete your account and everything
 synced to our server, contact us (below) from the email you signed in with; we delete it within 30
 days and confirm. You can also run your own sync server instead ([edge/DEPLOY.md](../edge/DEPLOY.md)),
 in which case nothing reaches ours.
