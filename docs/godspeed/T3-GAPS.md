@@ -64,7 +64,7 @@ searched for under several names; PARTIAL means Godspeed has a smaller version.
 | Agents | Sign in to an agent's MCP server from its auth warning | `669d8941e2` | MISSING: check how MCP auth failures show in Godspeed | med |
 | Sidebar | Copy a thread's branch name or relative path (Copy submenu) | `apps/web/src/components/Sidebar.tsx` ("Branch copied", "Path copied") | PARTIAL: Copy submenu has Path, Godspeed link, harness link, harness session ID (`shell.rs` `render_chat_copy_submenu`); no branch, no relative path | low |
 | Composer | Suggested next prompt after a Claude or Codex turn (Labs) | `b24959d579` | MISSING | low |
-| Composer | Send in background, or send and open a new thread | `packages/shared/src/keybindings.ts` (`composer.sendBackground`, `composer.sendAndNewThread`) | PARTIAL: Shift+Cmd+Enter sends and opens the next session, or a new one after the last (#PR); no background start from the new-session canvas | low |
+| Composer | Send in background, or send and open a new thread | `packages/shared/src/keybindings.ts` (`composer.sendBackground`, `composer.sendAndNewThread`) | PARTIAL: Shift+Cmd+Enter sends and opens the next session, or a new one after the last (#140); no background start from the new-session canvas | low |
 | Composer | Default setting: a follow-up queues or steers the running turn | `packages/contracts/src/settings.ts` (`followUpBehavior`); `settingsSearch.ts` ("Follow-up behavior") | MISSING: chosen per message, no default setting | low |
 | Composer | Send shortcut modes (Enter / Mod+Enter multiline / Mod+Enter) | `packages/contracts/src/settings.ts` (`sendShortcut`) | PARTIAL: Enter or Mod+Enter (`settings.rs` `ComposerSendBehavior`) | low |
 | Composer | Collapse the composer to one line while scrolling the conversation | `apps/web/src/components/chat/ChatComposer.tsx`; `packages/contracts/src/settings.ts` (`composerCollapseOnScroll`) | MISSING | low |
@@ -237,7 +237,7 @@ These T3 features were checked and Godspeed has them, so they are not rows above
 
 | Feature | Godspeed PR |
 |---|---|
-| Send and go to the next session: Shift+Cmd/Ctrl+Enter sends (or queues) the draft and opens the next session in the sidebar, or a new session after the last | #PR |
+| Send and go to the next session: Shift+Cmd/Ctrl+Enter sends (or queues) the draft and opens the next session in the sidebar, or a new session after the last | #140 |
 | Snooze a chat indefinitely: until the user wakes it or new activity does (row menu and bulk bar) | #121 |
 | Cycle terminals from the keyboard (Cmd+Shift+] / [ on macOS, Ctrl+Alt+] / [ elsewhere) while one is focused: the drawer's tabs, or the right pane's terminal tabs; rebindable under Panels | #118 |
 | A chat whose deleted worktree is recreated gets its setup again: the project's untracked files are copied back and its setup runs in the "(setup)" terminal | #117 |

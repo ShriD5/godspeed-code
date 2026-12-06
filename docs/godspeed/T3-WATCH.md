@@ -23,7 +23,7 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
-| 2026-12-06 | Cmd+Enter in an idle thread sends and opens the next thread in the sidebar, or a new thread after the last (`874e0ee0c8`) | PR #PR (Shift+Cmd/Ctrl+Enter here: Cmd+Enter already sends, or runs the latest queued row when empty) |
+| 2026-12-06 | Cmd+Enter in an idle thread sends and opens the next thread in the sidebar, or a new thread after the last (`874e0ee0c8`) | PR #140 (Shift+Cmd/Ctrl+Enter here: Cmd+Enter already sends, or runs the latest queued row when empty) |
 | 2026-12-06 | Claude reliability: resume after stopping a steered turn (`756baf87ad`), long retry loops not failed at 10 min (`5dea97de40`), conversation-not-found starts no empty turn (`aadf2c577c`), retry after a pre-init exit starts fresh (`d76b2d7660`), idle cleanup keeps background work (`926a41f7f0`), task list survives `/clear` (`f276ed3af3`), a late launcher reply kills nothing (`e3cfabeaf9`) | queued (check each against `harness/src/claude`) |
 | 2026-12-06 | Stop no longer waits behind a steer the provider holds (`4d0cf5061c`); a prompt stopped before the provider started can be edited and resent (`4f94f6b3cd`); a stopped turn shows its own diff (`15bea890fe`) | queued |
 | 2026-12-06 | Antigravity: limits through `agy usage` with JSON reset times (`2674f6dcaa`, `b4b9059c0f`), user and `~/.gemini` MCP servers reach AGY threads and delegates (`bb7885f76d`, `300daeb7f3`, `faef9d96b1`), PATH `agy` preferred (`82a879acd9`) | queued (Theo's AGY usage item; check our AGY usage source and MCP config) |
