@@ -915,7 +915,18 @@ impl Render for ShortcutsPage {
                 div()
                     .flex_1()
                     .min_w(px(160.0))
-                    .child(widgets::row_title(&theme, "Send messages with")),
+                    .child(widgets::row_title(&theme, "Send messages with"))
+                    .child(widgets::meta_line(
+                        &theme,
+                        vec![
+                            div()
+                                .child(format!(
+                                    "{} sends and opens the next session.",
+                                    crate::settings::badge_combo("mod-shift-enter")
+                                ))
+                                .into_any_element(),
+                        ],
+                    )),
             )
             .child(send_behavior_control);
         let compact_mode_row = widgets::card_row(&theme, false)
