@@ -4,7 +4,7 @@ A Godspeed always-on agent ("T3 watch") reviews new T3 Code commits and releases
 (github.com/pingdotgg/t3code), decides which features are worth having in Godspeed, implements the
 best one natively per run, and opens a pull request for review. It never merges.
 
-Reviewed T3 through: pingdotgg/t3code@36f4801cb3 (2026-11-28)
+Reviewed T3 through: pingdotgg/t3code@9865bccaa4 (2026-12-06)
 
 ## Rules
 
@@ -23,6 +23,17 @@ Newest first. Status: `PR #n`, `queued` (worth doing, not yet built), `skipped (
 
 | Date | T3 change | Status |
 |---|---|---|
+| 2026-12-06 | Cmd+Enter in an idle thread sends and opens the next thread in the sidebar, or a new thread after the last (`874e0ee0c8`) | PR #PR (Shift+Cmd/Ctrl+Enter here: Cmd+Enter already sends, or runs the latest queued row when empty) |
+| 2026-12-06 | Claude reliability: resume after stopping a steered turn (`756baf87ad`), long retry loops not failed at 10 min (`5dea97de40`), conversation-not-found starts no empty turn (`aadf2c577c`), retry after a pre-init exit starts fresh (`d76b2d7660`), idle cleanup keeps background work (`926a41f7f0`), task list survives `/clear` (`f276ed3af3`), a late launcher reply kills nothing (`e3cfabeaf9`) | queued (check each against `harness/src/claude`) |
+| 2026-12-06 | Stop no longer waits behind a steer the provider holds (`4d0cf5061c`); a prompt stopped before the provider started can be edited and resent (`4f94f6b3cd`); a stopped turn shows its own diff (`15bea890fe`) | queued |
+| 2026-12-06 | Antigravity: limits through `agy usage` with JSON reset times (`2674f6dcaa`, `b4b9059c0f`), user and `~/.gemini` MCP servers reach AGY threads and delegates (`bb7885f76d`, `300daeb7f3`, `faef9d96b1`), PATH `agy` preferred (`82a879acd9`) | queued (Theo's AGY usage item; check our AGY usage source and MCP config) |
+| 2026-12-06 | Manage MCP servers in Settings → Tools, import them from agents, Labs MCP gateway (`be12c40832`, `a625014164`, `8532924644`) | queued (large; new T3-GAPS row) |
+| 2026-12-06 | Previewed files join the draft (`5113a69098`); an over-limit attachment sends its local path in full access (`90306f3fa4`) | queued (new T3-GAPS row) |
+| 2026-12-06 | Scroll to end button when returning to a scrolled-up thread (`aa15becbd5`); undoing an archive reopens the thread (`7e6956b312`) | queued (check transcript return position and archive undo) |
+| 2026-12-06 | Load 2x more earlier turns and prefetch history on scroll (`0f624e48ad`, `db11a56cfa`) | queued (check transcript paging) |
+| 2026-12-06 | Mid-turn skill mentions queue instead of steering (`365e82841a`); Ctrl+Enter Send now with inline keycaps (`1b9a7d73b9`) | skipped (a live-run send already queues; Mod+Enter on an empty composer already runs the latest queued row) |
+| 2026-12-06 | Workflows workspace, environments (rename, pin, offline machines), Connect approvals, `t3code://new` host links, `.dmg` previews, voice model unload, docs site (`b338d3de25`, `8623a6c9c6`, `31eda1ce8a`, `56ac8dcc4a`, `370da66dec`, `8ae23c521d`, `d5fe438036`, `c5ba8711d7`, `26e8ab6fa9`) | skipped (T3-only surfaces, Connect out of scope, prompt links already a T3-GAPS row) |
+| 2026-12-06 | ~1000 minor fixes (T3 v0.1.14 and nightlies): forge/PR worktree edge cases, search and title Unicode handling, attachment format readers, Markdown streaming, focus and keyboard polish, terminal, mobile, desktop, relay, usage pricing, lint and CI | skipped (internal/minor) |
 | 2026-11-28 | Snooze a thread indefinitely: a Snooze preset that keeps it snoozed until woken by hand or new activity (`f875d2ab53`) | PR #121 |
 | 2026-11-28 | Warn when a machine is short on memory or disk, or overloaded, per machine and per thread, and tell agents its load through MCP (`70709c4d4d`, `9f887c5a39` shows CPU/memory/disk in thread details) | queued (large: needs a host sampler in the engine, a sidebar warning and an MCP field; Theo's memory-pressure item) |
 | 2026-11-28 | A composer send right after Stop queues instead of failing to steer (`9e385083d6`); Codex and OpenCode recover prompts an early Stop dropped (`1d015a3794`, `cc61cdb1e4`); agent auto-sends steer past an explicit queue (`5fda4f7bff`) | queued (check `DocHost::steer_queued_now` and the Codex stop path) |

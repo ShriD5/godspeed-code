@@ -957,6 +957,7 @@ actions!(
         Newline,
         MessageNewlineOrAccept,
         ModifiedSubmit,
+        SendAndNextChat,
         Submit,
         Undo,
         Redo,
@@ -1839,6 +1840,12 @@ pub fn init(cx: &mut App, send_behavior: ComposerSendBehavior) {
             )),
         }
     }
+
+    message_bindings.push(KeyBinding::new(
+        &platform_combo("mod-shift-enter"),
+        SendAndNextChat,
+        Some(MESSAGE_COMPOSER_CONTEXT),
+    ));
 
     let word_edit_prefix = if cfg!(target_os = "macos") {
         "alt"
@@ -6439,6 +6446,9 @@ pub struct Composer {
     popup_bar: crate::popover::MenuScrollbarState,
     pub(crate) current_key: String,
     sending: bool,
+    /// Sends this composer has handed to the engine, so a caller can tell
+    /// whether a submit actually sent.
+    sends_started: u64,
     /// Armed immediately before a blank-canvas send selects its minted chat.
     /// The state observer consumes it to distinguish that handoff from normal
     /// session navigation, which must continue to snap.
@@ -6773,6 +6783,7 @@ impl Composer {
             popup_bar: crate::popover::MenuScrollbarState::default(),
             current_key,
             sending: false,
+            sends_started: 0,
             launching_new_chat: false,
             failure: None,
             wizard: None,
@@ -9390,6 +9401,17 @@ impl Composer {
         }
     }
 
+    /// Submit as Enter would; true when that handed a message to the engine
+    /// (sent or queued), false when it did something else or nothing.
+    pub(crate) fn submit_reporting_send(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.input.read(cx).mention_has_selection {
+            return false;
+        }
+        let before = self.sends_started;
+        self.on_submit(cx);
+        self.sends_started > before
+    }
+
     /// Cmd/Ctrl+Enter remains an ordinary submit while the composer carries
     /// content. With a truly empty composer it instead activates the most
     /// recently queued row, and never turns an empty chord into Stop.
@@ -9725,6 +9747,7 @@ impl Composer {
         self.drafts.remove(&self.current_key);
         self.failure = None;
         self.sending = true;
+        self.sends_started += 1;
         // A queued row is represented by the queue panel, not the transcript.
         // Claiming an own-turn anchor for it here would replace the live
         // turn's runway with an id that has no transcript row yet.

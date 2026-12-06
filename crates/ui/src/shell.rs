@@ -28,7 +28,9 @@ use zeron_proto::{AuthState, ChatConfig, HarnessId, WorkspaceScope};
 use zeron_rpc::methods;
 
 use crate::changes::{Changes, ChangesEvent, DiscardWorkingTreeRequest};
-use crate::composer::{Composer, ComposerEvent, ComposerInput, ComposerInputEvent};
+use crate::composer::{
+    Composer, ComposerEvent, ComposerInput, ComposerInputEvent, SendAndNextChat,
+};
 use crate::files::{
     FileColumn, FilesCloseDisposition, FilesEvent, FilesSurface, WorkspacePathDrag,
 };
@@ -14833,6 +14835,9 @@ impl Render for Shell {
                 if matches!(this.route, Route::Chat) && !this.overlay_owns_keyboard(cx) {
                     this.archive_selected_chat(cx)
                 }
+            }))
+            .on_action(cx.listener(|this, _: &SendAndNextChat, window, cx| {
+                this.send_and_next_chat(window, cx)
             }))
             .on_action(cx.listener(|this, _: &SettleSession, _, cx| {
                 if matches!(this.route, Route::Chat) && !this.overlay_owns_keyboard(cx) {

@@ -33,6 +33,14 @@ pub(super) fn cycle_target(
     Some(order[next].clone())
 }
 
+/// Where send-and-next lands: the chat drawn after `current`, without wrapping
+/// back to the top. `None` (the last chat, or one not in the list) means a new
+/// session.
+pub(super) fn next_chat_after(order: &[String], current: &str) -> Option<String> {
+    let at = order.iter().position(|id| id == current)?;
+    order.get(at + 1).cloned()
+}
+
 pub(super) fn right_pane_expand_icon(expanded: bool) -> &'static str {
     if expanded {
         icons::COLLAPSE_ARROWS
@@ -228,6 +236,36 @@ impl Shell {
         let selected = self.state.read(cx).selected_chat.clone();
         if let Some(target) = cycle_target(&order, selected.as_deref(), forward) {
             self.open_chat(target, cx);
+        }
+    }
+
+    /// Shift+Cmd/Ctrl+Enter in the message composer: send (or queue) the
+    /// draft, then open the next chat in the sidebar so a reply round moves
+    /// down the list. The next chat is read before sending, since a send can
+    /// re-sort the list. On the new-session canvas it is a plain send. Side
+    /// chat composers share the key context, so only the main one acts.
+    pub(super) fn send_and_next_chat(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.route, Route::Chat)
+            || self.overlay_owns_keyboard(cx)
+            || !self.composer.focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+            self.composer
+                .update(cx, |composer, cx| composer.submit_reporting_send(cx));
+            return;
+        };
+        let next = next_chat_after(&self.sidebar_visible_order(cx), &chat_id);
+        let sent = self
+            .composer
+            .update(cx, |composer, cx| composer.submit_reporting_send(cx));
+        if !sent || self.state.read(cx).selected_chat.as_deref() != Some(chat_id.as_str()) {
+            return;
+        }
+        match next {
+            Some(next) => self.open_chat(next, cx),
+            None => self.open_new_session(None, cx),
         }
     }
 

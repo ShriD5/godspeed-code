@@ -32,6 +32,9 @@ impl Render for NavigationHost {
                 .on_action(cx.listener(|shell, _: &PrevSession, window, cx| {
                     shell.cycle_navigation(false, window, cx);
                 }))
+                .on_action(cx.listener(|shell, _: &SendAndNextChat, window, cx| {
+                    shell.send_and_next_chat(window, cx);
+                }))
                 .on_action(cx.listener(|shell, _: &NextTerminalTab, window, cx| {
                     shell.cycle_right_terminals(true, window, cx);
                 }))
@@ -671,5 +674,100 @@ fn pull_requests_from_a_chat_open_as_tabs_beside_the_focused_session(cx: &mut Te
                 before
             );
         });
+    });
+}
+
+fn send_and_next(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) -> Option<String> {
+    cx.update(|window, cx| {
+        let composer = shell.read(cx).composer.clone();
+        composer.update(cx, |composer, cx| {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_text(text, cx))
+        });
+        window.focus(&composer.focus_handle(cx), cx);
+    });
+    cx.simulate_keystrokes(&platform_combo("mod-shift-enter"));
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| shell.state.read(cx).selected_chat.clone())
+}
+
+#[gpui::test]
+fn send_and_next_sends_then_walks_down_the_sidebar_to_a_new_session(cx: &mut TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let (out, mut requests) = tokio::sync::mpsc::channel::<String>(64);
+    let (_replies, inbound) = tokio::sync::mpsc::channel::<String>(64);
+    let (shell, cx) = setup(cx);
+    shell.update(cx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            state.set_test_engine(crate::state::EngineHandle::from_test_client(
+                zeron_rpc::RpcClient::new(out, inbound),
+            ))
+        })
+    });
+    let mut sent = || {
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    assert_eq!(send_and_next(&shell, cx, "  ").as_deref(), Some("parent"));
+    sent();
+
+    assert_eq!(
+        send_and_next(&shell, cx, "first reply").as_deref(),
+        Some("other")
+    );
+    assert!(sent().contains("first reply"));
+
+    assert_eq!(send_and_next(&shell, cx, "last reply"), None);
+    assert!(sent().contains("last reply"));
+    shell.read_with(cx, |shell, _| assert!(matches!(shell.route, Route::Chat)));
+}
+
+#[gpui::test]
+fn send_and_next_in_a_side_chat_leaves_the_main_draft_alone(cx: &mut TestAppContext) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let (out, _requests) = tokio::sync::mpsc::channel::<String>(64);
+    let (_replies, inbound) = tokio::sync::mpsc::channel::<String>(64);
+    let (shell, cx) = setup(cx);
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.set_test_engine(crate::state::EngineHandle::from_test_client(
+                    zeron_rpc::RpcClient::new(out, inbound),
+                ))
+            });
+            shell.composer.update(cx, |composer, cx| {
+                composer
+                    .input
+                    .update(cx, |input, cx| input.set_text("main draft", cx))
+            });
+            let chat = serde_json::from_value(serde_json::json!({
+                "id": "side", "parentChatId": "parent", "deviceId": "local",
+                "archived": false, "createdAt": Utc::now(),
+            }))
+            .unwrap();
+            shell.open_side_chat(chat, shell.panel_key(cx), cx);
+            shell.activate_right_surface(RightSurface::SideChat(1), window, cx);
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    cx.simulate_keystrokes(&platform_combo("mod-shift-enter"));
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell.state.read(cx).selected_chat.as_deref(),
+            Some("parent")
+        );
+        assert_eq!(shell.composer.read(cx).input.read(cx).text(), "main draft");
     });
 }
