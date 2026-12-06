@@ -132,7 +132,7 @@ fn catalog() -> Vec<ToolDef> {
                     "parent": { "type": "string", "description": "Parent chat to record (id, prefix, or title). Defaults to the chat you are speaking from." },
                     "notify": { "type": "boolean", "default": false, "description": "Wake this parent with durable notifications when the child needs approval, completes, or fails. Requires parent and child on the same device." },
                     "harness": { "type": "string", "description": "Harness id (see list_harnesses with the chosen device). Defaults to claude-code when available." },
-                    "model": { "type": "string", "description": "Model id from list_models on the chosen device. Omit for the harness default. For Cursor, also accepts any model id its CLI supports (e.g. a parameterized id like grok-4.7-high), even if list_models doesn't enumerate it." },
+                    "model": { "type": "string", "description": "Model id from list_models on the chosen device. Omit to use this chat's model when the harness is the same and the device offers it, else the harness default. For Cursor, also accepts any model id its CLI supports (e.g. a parameterized id like grok-4.7-high), even if list_models doesn't enumerate it." },
                     "reasoning": { "type": "string", "description": "Reasoning level the model supports (e.g. low, medium, high, max)." },
                     "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "default": "workspace-write" },
                     "access_mode": { "type": "string", "enum": ["supervised", "auto-accept-edits", "auto", "full-access"], "description": "What the new chat's agent may do before it asks. Defaults to your own chat's mode and never exceeds it." },
@@ -1179,6 +1179,8 @@ impl Tools {
     }
 
     async fn create_chat(&self, args: CreateChatArgs) -> anyhow::Result<Value> {
+        // The calling chat's harness and model, for a new chat that names none.
+        let mut own_model = None;
         let origin_conductor = match self.godspeed.origin().chat_id.as_deref() {
             Some(origin) => {
                 let chat = self.godspeed.resolve_chat(origin).await?;
@@ -1187,6 +1189,7 @@ impl Tools {
                     "Side chats cannot create chats. Ask your parent chat to create another side chat.",
                 )
                 .await?;
+                own_model = chat.config.as_ref().map(|c| (c.harness, c.model.clone()));
                 self.godspeed.conductor_membership(&chat.id).await?
             }
             None => None,
@@ -1340,6 +1343,25 @@ impl Tools {
                     .join(", ")
             );
         }
+        // No model asked: this chat's own, on the same harness, where the
+        // device offers it. Left unset, the new chat runs on the CLI's own
+        // default, which need not be the model this chat runs.
+        let model = match args.model.clone() {
+            Some(model) => Some(model),
+            None => match own_model
+                .filter(|(own_harness, _)| *own_harness == harness)
+                .and_then(|(_, model)| model)
+            {
+                Some(inherited) => self
+                    .godspeed
+                    .models_on(harness, Some(&device_id))
+                    .await
+                    .ok()
+                    .filter(|models| models.iter().any(|m| m.id == inherited))
+                    .map(|_| inherited),
+                None => None,
+            },
+        };
         let reasoning: Option<ReasoningLevel> = match args.reasoning.as_deref() {
             Some(raw) => Some(parse_enum("reasoning level", raw).map_err(anyhow::Error::msg)?),
             None => None,
@@ -1369,7 +1391,7 @@ impl Tools {
         let config = ChatConfig {
             instance: None,
             harness,
-            model: args.model.clone(),
+            model: model.clone(),
             reasoning,
             model_options: Default::default(),
             sandbox: access_mode.map_or(sandbox, |mode| mode.legacy().0),
@@ -1485,7 +1507,7 @@ impl Tools {
             "deviceId": device_id,
             "project": space.as_ref().map(|s| json!({ "id": s.id, "name": s.display_name(), "path": s.path })),
             "harness": harness,
-            "model": args.model,
+            "model": model,
             "reasoning": reasoning,
             "title": args.title,
             "parentChatId": parent_chat_id,
@@ -4048,6 +4070,41 @@ mod tests {
         assert_eq!(created["deviceId"], "dev-remote");
         let created = tools.call("create_chat", json!({})).await.unwrap();
         assert_eq!(created["deviceId"], "dev-local");
+    }
+
+    #[tokio::test]
+    async fn a_chat_created_without_a_model_runs_its_creators() {
+        let from = |id: &str| Origin {
+            chat_id: Some(id.into()),
+            device_id: Some("dev-local".into()),
+        };
+        let world = Arc::new(World::default());
+        let alpha = tools(world.clone(), from("chat-alpha-1"));
+        let created = alpha.call("create_chat", json!({})).await.unwrap();
+        assert_eq!(created["model"], "opus", "inherited");
+        let picked = alpha
+            .call("create_chat", json!({"model": "sonnet"}))
+            .await
+            .unwrap();
+        assert_eq!(picked["model"], "sonnet", "an explicit pick wins");
+        // A model the target device does not offer is not inherited.
+        let off_catalog = json!({
+            "id": "chat-custom", "deviceId": "dev-local", "title": "Custom",
+            "archived": false, "spaceId": "space-1",
+            "config": { "harness": "claude-code", "model": "gateway/x", "sandbox": "workspace-write" },
+            "createdAt": "2026-09-01T00:00:00Z"
+        });
+        let world = Arc::new(World {
+            extra_chats: vec![off_catalog],
+            ..Default::default()
+        });
+        let created = tools(world.clone(), from("chat-custom"))
+            .call("create_chat", json!({}))
+            .await
+            .unwrap();
+        assert!(created["model"].is_null(), "{created}");
+        let writes = world.writes.lock().unwrap();
+        assert!(writes[0].1["config"]["model"].is_null());
     }
 
     #[tokio::test]

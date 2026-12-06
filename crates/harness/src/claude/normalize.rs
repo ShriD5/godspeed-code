@@ -375,6 +375,13 @@ pub(crate) struct Normalizer {
     turn_error_shown: bool,
     /// This turn already emitted its [`AgentEvent::UsageLimit`].
     turn_limited: bool,
+    /// A blocking `rate_limit_event` not shown yet. The CLI follows it with
+    /// an assistant error frame whose own text names the model and the reset
+    /// ("You've hit your Fable limit · resets Dec 5…"); that frame shows the
+    /// limit once, and this wording stands in only when it brings no text.
+    pending_limit: Option<String>,
+    /// This turn already showed its usage limit as an `Error` part.
+    limit_shown: bool,
     /// The latest window reset any `rate_limit_event` named, rejected or
     /// not: the reset for a limit error that arrives without its own.
     window_reset: Option<chrono::DateTime<chrono::Utc>>,
@@ -413,6 +420,8 @@ impl Normalizer {
             streamed_text: false,
             turn_error_shown: false,
             turn_limited: false,
+            pending_limit: None,
+            limit_shown: false,
             window_reset: None,
             user_denials: Default::default(),
             denial_reasons: Default::default(),
@@ -1101,9 +1110,21 @@ impl Normalizer {
                 if let Some(code) = &f.error {
                     self.turn_error_shown = true;
                     let text = frame_text(&f.message);
-                    out.push(AgentEvent::Error {
-                        message: assistant_error_message(code, &text),
-                    });
+                    let message = if code == "rate_limit" && !is_prompt_too_long(&text) {
+                        // The CLI's own text says which model ran out and
+                        // when it resets; the window wording is the fallback.
+                        let pending = self.pending_limit.take();
+                        self.limit_shown = true;
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            text.to_owned()
+                        } else {
+                            pending.unwrap_or_else(|| assistant_error_text(code))
+                        }
+                    } else {
+                        assistant_error_message(code, &text)
+                    };
+                    out.push(AgentEvent::Error { message });
                     // "You've hit your limit · resets 3pm (Europe/London)":
                     // the text's reset, else the last window event's.
                     if code == "rate_limit" && !is_prompt_too_long(&text) && !self.turn_limited {
@@ -1224,11 +1245,14 @@ impl Normalizer {
                 }
                 let window =
                     rate_window_label(f.rate_limit_info.rate_limit_type.as_deref().unwrap_or(""));
-                let mut out = vec![AgentEvent::Error {
-                    message: format!(
+                // Held for the assistant error frame that follows (see
+                // `pending_limit`); the result shows it if none does.
+                if !self.limit_shown {
+                    self.pending_limit = Some(format!(
                         "Claude {window} limit reached — the turn was blocked. Try again after it resets."
-                    ),
-                }];
+                    ));
+                }
+                let mut out = Vec::new();
                 if !self.turn_limited {
                     self.turn_limited = true;
                     out.push(crate::limits::event(
@@ -1271,7 +1295,10 @@ impl Normalizer {
                     cache_read_tokens: f.usage.cache_read_input_tokens,
                     cache_write_tokens: f.usage.cache_creation_input_tokens,
                 };
-                let error_shown = std::mem::take(&mut self.turn_error_shown);
+                self.limit_shown = false;
+                let pending_limit = self.pending_limit.take();
+                let error_shown =
+                    std::mem::take(&mut self.turn_error_shown) || pending_limit.is_some();
                 let limited = std::mem::take(&mut self.turn_limited);
                 let context_full = f.terminal_reason.as_deref() == Some("prompt_too_long")
                     || f.result.as_deref().is_some_and(is_prompt_too_long);
@@ -1376,6 +1403,9 @@ impl Normalizer {
                             // telemetry, typically `error_during_execution`
                             // after an abort): nothing user-relevant to show.
                             _ if !diagnostics.is_empty() => None,
+                            // The turn's failure is already on screen (a
+                            // held usage limit, an assistant error code).
+                            _ if error_shown => None,
                             _ => Some(result_error_text(&f.subtype).to_owned()),
                         }
                     };
@@ -1390,7 +1420,10 @@ impl Normalizer {
                         session_id: f.session_id,
                     }
                 };
-                let mut out = Vec::new();
+                let mut out: Vec<AgentEvent> = pending_limit
+                    .map(|message| AgentEvent::Error { message })
+                    .into_iter()
+                    .collect();
                 if let Some(window) = window {
                     out.push(AgentEvent::ContextUsage {
                         tokens: None,
@@ -1527,6 +1560,63 @@ mod tests {
         ));
     }
 
+    fn done_of(events: &[AgentEvent]) -> (DoneStatus, Option<String>) {
+        events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Done { status, error, .. } => Some((*status, error.clone())),
+                _ => None,
+            })
+            .expect("a Done event")
+    }
+
+    fn errors_of(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Error { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_usage_limit_shows_once_in_the_clis_words() {
+        // Live 2.1.332 with Fable's weekly limit spent: the event, then a
+        // synthetic assistant frame naming the model, then the result.
+        let frames = [
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796457600,"rateLimitType":"seven_day_overage_included","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false}}"#,
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your Fable limit · resets Dec 5, 8am (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."}]},"parent_tool_use_id":null,"session_id":"s","error":"rate_limit","api_error_status":429,"api_error":"usage_limit_reached"}"#,
+            r#"{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":429,"result":"You've hit your Fable limit · resets Dec 5, 8am (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.","session_id":"s"}"#,
+        ];
+        let mut norm = Normalizer::new();
+        let events: Vec<AgentEvent> = frames
+            .iter()
+            .flat_map(|line| norm.normalize(crate::claude::wire::parse_frame(line).unwrap(), false))
+            .collect();
+        let errors = errors_of(&events);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("You've hit your Fable limit · resets Dec 5"));
+        assert_eq!(done_of(&events), (DoneStatus::Errored, None));
+
+        // An event with no assistant frame after it still shows, before Done.
+        let mut norm = Normalizer::new();
+        let mut events =
+            norm.normalize(crate::claude::wire::parse_frame(frames[0]).unwrap(), false);
+        assert!(errors_of(&events).is_empty(), "held for the assistant frame");
+        events.extend(norm.normalize(
+            crate::claude::wire::parse_frame(
+                r#"{"type":"result","subtype":"error_during_execution","errors":[],"session_id":"s"}"#,
+            )
+            .unwrap(),
+            false,
+        ));
+        let errors = errors_of(&events);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("Claude weekly limit reached"));
+        assert_eq!(done_of(&events), (DoneStatus::Errored, None));
+    }
+
     fn normalize_one(raw: &str) -> Vec<AgentEvent> {
         let frame = crate::claude::wire::parse_frame(raw).expect("frame parses");
         Normalizer::new().normalize(frame, false)
@@ -1537,9 +1627,11 @@ mod tests {
         let blocked = normalize_one(
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected"}}"#,
         );
+        // The blocking window's wording is held for the assistant frame or
+        // result that follows; the limit itself is reported at once.
         assert!(matches!(
             blocked.as_slice(),
-            [AgentEvent::Error { .. }, AgentEvent::UsageLimit { reset_at: None, .. }]
+            [AgentEvent::UsageLimit { reset_at: None, .. }]
         ));
         for overage in [
             r#""overageStatus":"allowed""#,
