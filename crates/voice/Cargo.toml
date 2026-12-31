@@ -12,7 +12,7 @@ parakeet-rs = { version = "=0.3.8", default-features = false, features = ["cpu",
 # pre-Rust-1.100 `target/<profile>/build/<pkg>-<hash>/out` layout and panics on
 # Windows under Cargo 1.100's `build/<pkg>/<hash>/out` layout. Windows links the
 # system DirectML/DX12 libraries and does not bundle ort dylibs.
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-27"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-27"] }
 cpal = "=0.17.3"
 rubato = "=0.16.2"
 reqwest.workspace = true
